@@ -128,11 +128,17 @@ def digipeat(frame: APRSFrame, mycall: str, aliases: str = "WIDE") -> APRSFrame:
     """
     The frame as a digipeater at ``mycall`` would repeat it.
 
-    The next unused hop must be ``mycall`` itself, or a new-paradigm alias:
-    one of ``aliases`` followed by n, with hops left (``WIDE2-1``). Each
-    repeat inserts ``mycall`` as used, and counts the alias down; an alias
-    with no hops left is marked used. Used hops keep their has-been-repeated
-    bit, as AX.25 has it (TNC2 text shows a ``*`` on the last).
+    The next unused hop must be ``mycall`` itself, or a new-paradigm n-N
+    alias with hops left that ``aliases`` (comma separated) allows:
+
+    - ``WIDE``: any ``WIDEn-N``
+    - ``WIDE1``: only ``WIDE1-1``, as a fill-in digipeater does
+    - ``WIDE2-2``: ``WIDE2-N`` with N at most 2 (``WIDE2-7`` is refused)
+
+    Each repeat inserts ``mycall`` as used, and counts the alias down; an
+    alias with no hops left is marked used. Used hops keep their
+    has-been-repeated bit, as AX.25 has it (TNC2 text shows a ``*`` on the
+    last).
 
     >>> f = APRSFrame.from_str("KF7HVM-9>APRS,WIDE1-1,WIDE2-1:>hi")
     >>> str(digipeat(f, "N0CALL-10"))
@@ -145,6 +151,19 @@ def digipeat(frame: APRSFrame, mycall: str, aliases: str = "WIDE") -> APRSFrame:
     Traceback (most recent call last):
     ...
     aprs_stations.packets.RelayError: N0CALL already repeated it
+
+    A fill-in digipeater repeats WIDE1 only:
+
+    >>> str(digipeat(f, "N0CALL", aliases="WIDE1"))
+    'KF7HVM-9>APRS,N0CALL,WIDE1*,WIDE2-1:>hi'
+    >>> digipeat(APRSFrame.from_str("KF7HVM-9>APRS,WIDE2-2:>hi"), "N0CALL", "WIDE1")
+    Traceback (most recent call last):
+    ...
+    aprs_stations.packets.RelayError: the next hop is WIDE2-2, not N0CALL or WIDE1
+    >>> digipeat(APRSFrame.from_str("KF7HVM-9>APRS,WIDE2-5:>hi"), "N0CALL", "WIDE1,WIDE2-2")
+    Traceback (most recent call last):
+    ...
+    aprs_stations.packets.RelayError: the next hop is WIDE2-5, not N0CALL or WIDE1,WIDE2-2
     """
     me = Address.from_any(mycall)
     path = [attrs.evolve(a) for a in frame.path]
@@ -154,13 +173,11 @@ def digipeat(frame: APRSFrame, mycall: str, aliases: str = "WIDE") -> APRSFrame:
     if hop is None:
         raise RelayError("its path is used up")
     nxt = path[hop]
-    prefixes = [p.strip().upper() for p in aliases.split(",") if p.strip()]
     call = nxt.callsign.decode("latin1").upper()
     if _same_address(nxt, me):
         path[hop] = attrs.evolve(nxt, digi=True)
-    elif (
-        any(call.startswith(p) and call[len(p) :].isdigit() for p in prefixes)
-        and nxt.ssid > 0
+    elif nxt.ssid > 0 and any(
+        _alias_allows(a, call, nxt.ssid) for a in aliases.split(",")
     ):
         left = nxt.ssid - 1
         path[hop] = attrs.evolve(nxt, ssid=left, digi=left == 0)
@@ -170,6 +187,18 @@ def digipeat(frame: APRSFrame, mycall: str, aliases: str = "WIDE") -> APRSFrame:
     else:
         raise RelayError(f"the next hop is {nxt}, not {mycall} or {aliases}")
     return attrs.evolve(frame, path=path)
+
+
+def _alias_allows(alias: str, call: str, hops: int) -> bool:
+    """Whether ``alias`` (``WIDE``, ``WIDE1``, ``WIDE2-2``) covers ``call``-``hops``."""
+    name, _, most = alias.strip().upper().partition("-")
+    if not name or (most and not most.isdigit()):
+        return False
+    if most and hops > int(most):
+        return False
+    if name[-1].isdigit():
+        return call == name
+    return call.startswith(name) and call[len(name) :].isdigit()
 
 
 def _same_address(a: Address, b: Address) -> bool:

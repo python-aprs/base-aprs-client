@@ -243,7 +243,10 @@ hears and `tx-serial1` transmits:
 
 `digipeat` repeats a packet whose next hop is the station's callsign or an
 n-N alias (`WIDE1-1`, `WIDE2-2`): it inserts the callsign as used and counts
-the alias down, and never repeats a packet it already repeated. To repeat
+the alias down, and never repeats a packet it already repeated. *Digipeat
+aliases* picks which n-N aliases it answers: `WIDE` (any), `WIDE1` (a
+fill-in digi: WIDE1 only), or `WIDE1, WIDE2-2` (WIDE1, and WIDE2 with at
+most 2 hops, so a `WIDE2-7` flood isn't repeated). To repeat
 on the same port, leave out the `port:` tag, or use `port:{port}`.
 
 An igate is two triggers on a station with a TNC port and an APRS-IS port:

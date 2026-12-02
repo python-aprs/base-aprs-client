@@ -303,7 +303,8 @@ ACTIONS: dict[str, Action] = {
                     "aliases",
                     "Digipeat aliases",
                     default="WIDE",
-                    help="digipeat repeats paths with these n-N aliases, and its own call",
+                    help="WIDE: any WIDEn-N. WIDE1: WIDE1 only (fill-in). WIDE2-2: WIDE2 "
+                    "with at most 2 hops. Its own call is always repeated.",
                 ),
                 Param(
                     "path",
