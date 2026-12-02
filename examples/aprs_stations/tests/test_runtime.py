@@ -28,26 +28,44 @@ async def peer(sim):
         yield client
 
 
-async def make_station(api, sim, **fields):
+async def make_port(api, sim, name="IS", login="N0CALL", **fields):
+    body = {
+        "name": name,
+        "url": f"aprsis://{sim.host}:{sim.port}",
+        "login": login,
+    } | fields
+    r = await api.post("/api/ports", json=body)
+    assert r.status_code == 201, r.text
+    pid = r.json()["id"]
+
+    async def connected():
+        r = await api.get(f"/api/ports/{pid}")
+        return r.json()["status"]["state"] == "connected"
+
+    await eventually(connected)
+    return pid
+
+
+async def make_station(api, sim, port_ids=None, **fields):
+    if port_ids is None:
+        port_ids = [await make_port(api, sim)]
     body = {
         "name": "Test",
         "callsign": "N0CALL-10",
-        "connection": f"aprsis://{sim.host}:{sim.port}",
         "enabled": True,
         "latitude": 47.6,
         "longitude": -122.3,
+        "port_ids": port_ids,
     } | fields
     r = await api.post("/api/stations", json=body)
     assert r.status_code == 201, r.text
-    sid = r.json()["id"]
+    return r.json()["id"]
 
-    async def connected():
-        r = await api.get(f"/api/stations/{sid}/status")
-        return r.json()["state"] == "connected"
 
-    if body["enabled"]:
-        await eventually(connected)
-    return sid
+async def policy(api, **body):
+    r = await api.post("/api/policies", json={"name": "p"} | body)
+    assert r.status_code == 201, r.text
+    return r.json()
 
 
 async def add(api, sid, what, **body):
@@ -99,7 +117,7 @@ async def test_event_trigger_auto_replies(api, sim, peer):
 
 async def test_schedule_trigger_and_path_policy(api, sim, peer):
     sid = await make_station(api, sim, path="WIDE1-1")
-    await add(api, sid, "policies", packet_type="status", path="WIDE1-2")
+    await policy(api, match_tags=["type:status", "station:test"], set_path="WIDE1-2")
     await add(
         api,
         sid,
@@ -118,9 +136,7 @@ async def test_schedule_trigger_and_path_policy(api, sim, peer):
 
 async def test_throttle_drops_and_defers(api, sim, peer):
     sid = await make_station(api, sim)
-    policy = await add(
-        api, sid, "policies", packet_type="status", min_interval_seconds=60
-    )
+    limit = await policy(api, match_tags=["type:status"], min_interval_seconds=60)
     send = f"/api/stations/{sid}/send"
     assert (await api.post(send, json={"kind": "status", "text": "one"})).json()["ok"]
     r = (await api.post(send, json={"kind": "status", "text": "two"})).json()
@@ -129,7 +145,7 @@ async def test_throttle_drops_and_defers(api, sim, peer):
     assert (await api.post(send, json={"kind": "bulletin", "text": "b"})).json()["ok"]
 
     await api.patch(
-        f"/api/policies/{policy['id']}",
+        f"/api/policies/{limit['id']}",
         json={"over_limit": "defer", "min_interval_seconds": 1},
     )
     await api.post(send, json={"kind": "status", "text": "three"})
@@ -236,36 +252,117 @@ async def test_twilio_texts_last_known_position(api, sim, peer, monkeypatch):
     assert "openstreetmap.org" in body["Body"]
 
 
-async def test_toggle_and_reconfigure_while_running(api, sim, peer):
-    a = await make_station(api, sim, callsign="N0CALL-10")
-    b = await make_station(api, sim, callsign="N0CALL-11", name="Other")
-    status = {s["station_id"]: s["state"] for s in (await api.get("/api/status")).json()}
-    assert status == {a: "connected", b: "connected"}
+async def test_stations_share_a_port_and_move_without_reconnecting(api, sim, peer):
+    one = await make_port(api, sim, name="one", login="N0CALL-50")
+    two = await make_port(api, sim, name="two", login="N0CALL-51")
+    a = await make_station(api, sim, port_ids=[one], callsign="N0CALL-10")
+    b = await make_station(api, sim, port_ids=[one], callsign="N0CALL-11", name="Other")
+    states = {
+        s["id"]: s["status"]["state"] for s in (await api.get("/api/stations")).json()
+    }
+    assert states == {a: "on the air", b: "on the air"}
+
+    sup = api._transport.app.state.supervisor
+    port_one, station_b = sup.ports[one], sup.stations[b]
+    await api.patch(f"/api/stations/{b}", json={"port_ids": [two]})
+    await api.patch(f"/api/stations/{b}", json={"path": "WIDE2-1"})
+    assert sup.ports[one] is port_one and sup.stations[b] is station_b
+    assert [str(x) for x in station_b.client.default_path] == ["WIDE2-1"]
+    r = (
+        await api.post(f"/api/stations/{b}/send", json={"kind": "status", "text": "x"})
+    ).json()
+    assert r["ok"] and r["detail"].startswith("sent on two:")
+
+    # renaming a port doesn't reconnect it; changing its login does
+    await api.patch(f"/api/ports/{one}", json={"name": "uno"})
+    assert sup.ports[one] is port_one
+    await api.patch(f"/api/ports/{one}", json={"login": "N0CALL-52"})
+    assert sup.ports[one] is not port_one
 
     await api.patch(f"/api/stations/{a}", json={"enabled": False})
-    status = {s["station_id"]: s["state"] for s in (await api.get("/api/status")).json()}
-    assert status == {a: "off", b: "connected"}
+    states = {
+        s["id"]: s["status"]["state"] for s in (await api.get("/api/stations")).json()
+    }
+    assert states[a] == "off"
 
-    # a path change applies without reconnecting
-    sup = api._transport.app.state.supervisor
-    runner = sup.runners[b]
-    await api.patch(f"/api/stations/{b}", json={"path": "WIDE2-1"})
-    assert sup.runners[b] is runner
-    assert [str(x) for x in runner.client.default_path] == ["WIDE2-1"]
-    # a callsign change reconnects
-    await api.patch(f"/api/stations/{b}", json={"callsign": "N0CALL-12"})
-    assert sup.runners[b] is not runner
+
+async def test_a_station_on_two_ports_sends_on_both(api, sim, peer):
+    one = await make_port(api, sim, name="one", login="N0CALL-50")
+    two = await make_port(api, sim, name="two", login="N0CALL-51", transmit=False)
+    sid = await make_station(api, sim, port_ids=[one, two])
+    r = (
+        await api.post(f"/api/stations/{sid}/send", json={"kind": "status", "text": "x"})
+    ).json()
+    assert r["ok"]
+    assert (
+        "sent on one" in r["detail"]
+        and "held on two (two is receive only)" in r["detail"]
+    )
+
+
+async def test_policies_cascade_on_tags(api, sim, peer):
+    port = await make_port(api, sim, name="rf", tags=["band:2m"])
+    sid = await make_station(api, sim, port_ids=[port], tags=["user:admin", "net:tue"])
+    # the user's policy tags net statuses; a global policy blocks tagged packets on 2m
+    await policy(
+        api, name="mark", match_tags=["net:tue", "type:status"], add_tags=["quiet"]
+    )
+    await policy(
+        api, name="hush", match_tags=["quiet", "band:2m"], block=True, is_global=True
+    )
+    send = f"/api/stations/{sid}/send"
+    r = (await api.post(send, json={"kind": "status", "text": "x"})).json()
+    assert not r["ok"] and "blocked by hush" in r["detail"]
+    assert (await api.post(send, json={"kind": "bulletin", "text": "b"})).json()["ok"]
+
+    async def held():
+        rows = (await api.get(f"/api/stations/{sid}/packets?direction=held")).json()
+        return rows
+
+    (row,) = await eventually(held)
+    assert row["detail"] == "blocked by hush; policies: mark → hush"
+    assert {"quiet", "band:2m", "port:rf", "station:Test", "type:status"} <= set(
+        row["tags"]
+    )
+
+
+async def test_message_retries_keep_their_trigger_tags(api, sim, peer, monkeypatch):
+
+    sid = await make_station(api, sim)
+    trigger = await add(
+        api,
+        sid,
+        "triggers",
+        name="nag",
+        kind="schedule",
+        interval_seconds=3600,
+        action="send_message",
+        tags=["urgent"],
+        params={"to": "NOBODY", "text": "are you there", "ack": "yes"},
+    )
+    runner = api._transport.app.state.supervisor.stations[sid]
+    runner.client.retry_period = 0.2
+    runner.client.retries = 1
+    await policy(api, match_tags=["urgent"], add_tags=["seen"])
+    r = (await api.post(f"/api/triggers/{trigger['id']}/fire")).json()
+    assert not r["ok"] and "never acked" in r["detail"]
+
+    async def sent():
+        rows = (await api.get(f"/api/stations/{sid}/packets?direction=tx")).json()
+        return rows if len(rows) >= 2 else None
+
+    rows = await eventually(sent)
+    assert all({"urgent", "seen", "trigger:nag"} <= set(row["tags"]) for row in rows)
 
 
 async def test_throttle_survives_a_restart(api, sim, peer):
     sid = await make_station(api, sim)
-    await add(api, sid, "policies", packet_type="status", min_interval_seconds=600)
+    await policy(api, match_tags=["type:status"], min_interval_seconds=600)
     send = f"/api/stations/{sid}/send"
     assert (await api.post(send, json={"kind": "status", "text": "one"})).json()["ok"]
     sup = api._transport.app.state.supervisor
-    await sup.runners[sid].stop()  # flushes the packet log
-    del sup.runners[sid]
-    await sup.sync(sid)
-    await eventually(lambda: sup.runners[sid].status.state == "connected")
+    await sup.stop()  # writes the throttle marks
+    await sup.start()
+    await eventually(lambda: sup.stations[sid].on_air())
     r = (await api.post(send, json={"kind": "status", "text": "two"})).json()
     assert not r["ok"] and "dropped" in r["detail"]

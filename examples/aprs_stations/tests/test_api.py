@@ -40,12 +40,8 @@ async def as_user(api: httpx.AsyncClient, name: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
-STATION = {
-    "name": "Home",
-    "callsign": "n0call-10",
-    "connection": "aprsis://localhost:1",
-    "path": "wide1-1, wide2-1",
-}
+PORT = {"name": "IS", "url": "aprsis://localhost:1", "login": "n0call"}
+STATION = {"name": "Home", "callsign": "n0call-10", "path": "wide1-1, wide2-1"}
 
 
 async def test_station_crud_and_ownership(api):
@@ -54,6 +50,7 @@ async def test_station_crud_and_ownership(api):
     station = r.json()
     assert station["callsign"] == "N0CALL-10"
     assert station["path"] == "WIDE1-1,WIDE2-1"
+    assert station["tags"] == ["user:admin"]  # the creator, by default
     assert not station["enabled"]
     sid = station["id"]
 
@@ -64,11 +61,11 @@ async def test_station_crud_and_ownership(api):
     bob = await as_user(api, "bob")
     assert (await api.get("/api/stations", headers=bob)).json() == []
     assert (await api.get(f"/api/stations/{sid}", headers=bob)).status_code == 404
-    assert (
-        await api.post("/api/users", headers=bob, json={"username": "x", "password": "y"})
-    ).status_code == 403
+    r = await api.post("/api/users", headers=bob, json={"username": "x", "password": "y"})
+    assert r.status_code == 403
     r = await api.post("/api/stations", headers=bob, json=STATION | {"name": "Bob's"})
     bobs = r.json()["id"]
+    assert r.json()["tags"] == ["user:bob"]
     assert [s["id"] for s in (await api.get("/api/stations")).json()] == [sid]
     assert len((await api.get("/api/stations?all=true")).json()) == 2
     # an admin can manage anyone's station
@@ -81,13 +78,55 @@ async def test_station_crud_and_ownership(api):
 async def test_station_validation(api):
     for bad in (
         {"callsign": "not a call"},
-        {"connection": "http://example.com"},
         {"path": "WIDE1-1,not valid"},
         {"latitude": 91},
         {"symbol": "/"},
+        {"port_ids": [99]},
     ):
         r = await api.post("/api/stations", json=STATION | bad)
         assert r.status_code == 422, bad
+
+
+async def test_ports_sharing_and_assignment(api):
+    r = await api.post("/api/ports", json=PORT | {"tags": "radio:home, user:admin"})
+    assert r.status_code == 201, r.text
+    port = r.json()
+    assert port["login"] == "N0CALL"
+    assert port["tags"] == ["radio:home", "user:admin"]
+    for bad in ({"url": "http://x"}, {"login": ""}):
+        assert (await api.post("/api/ports", json=PORT | bad)).status_code == 422, bad
+
+    bob = await as_user(api, "bob")
+    # bob can't see or use the admin's port until it's shared
+    assert (await api.get("/api/ports", headers=bob)).json() == []
+    r = await api.post(
+        "/api/stations", headers=bob, json=STATION | {"port_ids": [port["id"]]}
+    )
+    assert r.status_code == 422
+    r = await api.post("/api/ports", headers=bob, json=PORT | {"shared": True})
+    assert r.status_code == 403  # only admins share
+
+    await api.patch(f"/api/ports/{port['id']}", json={"shared": True})
+    seen = (await api.get("/api/ports", headers=bob)).json()
+    assert [p["id"] for p in seen] == [port["id"]]
+    assert seen[0]["passcode"] == "********" and not seen[0]["can_edit"]
+    r = await api.patch(f"/api/ports/{port['id']}", headers=bob, json={"name": "x"})
+    assert r.status_code == 403
+
+    r = await api.post(
+        "/api/stations", headers=bob, json=STATION | {"port_ids": [port["id"]]}
+    )
+    assert r.status_code == 201, r.text
+    sid = r.json()["id"]
+    assert r.json()["port_ids"] == [port["id"]]
+    r = await api.patch(f"/api/stations/{sid}", headers=bob, json={"port_ids": []})
+    assert r.json()["port_ids"] == []
+
+    # deleting a port leaves its stations, without it
+    await api.patch(f"/api/stations/{sid}", headers=bob, json={"port_ids": [port["id"]]})
+    assert (await api.delete(f"/api/ports/{port['id']}")).status_code == 204
+    r = await api.get(f"/api/stations/{sid}", headers=bob)
+    assert r.json()["port_ids"] == []
 
 
 async def test_trigger_crud_and_secret_masking(api):
@@ -153,38 +192,93 @@ async def test_trigger_validation(api):
     assert (await api.post(url, json=base | {"params": {"text": "x"}})).status_code == 201
 
 
-async def test_policy_crud(api):
-    sid = (await api.post("/api/stations", json=STATION)).json()["id"]
+async def test_policy_crud_and_scopes(api):
     r = await api.post(
-        f"/api/stations/{sid}/policies",
+        "/api/policies",
         json={
-            "packet_type": "status",
+            "name": "status limit",
+            "match_tags": "type:status",
             "min_interval_seconds": 600,
             "over_limit": "defer",
+            "set_path": "wide1-2",
         },
     )
     assert r.status_code == 201, r.text
-    pid = r.json()["id"]
-    r = await api.patch(f"/api/policies/{pid}", json={"path": "wide1-2"})
-    assert r.json()["path"] == "WIDE1-2"
-    assert r.json()["over_limit"] == "defer"
+    mine = r.json()
+    assert mine["match_tags"] == ["type:status"]
+    assert mine["set_path"] == "WIDE1-2"
+    assert not mine["is_global"]
+    assert "1 per 600s" in mine["summary"]
+    r = await api.patch(f"/api/policies/{mine['id']}", json={"days": "sat,sun"})
+    assert r.json()["days"] == "sat,sun"
+    for bad in ({"days": "someday"}, {"start_time": "25:00"}, {"match_regex": "("}):
+        r = await api.patch(f"/api/policies/{mine['id']}", json=bad)
+        assert r.status_code == 422, bad
+
+    r = await api.post(
+        "/api/policies", json={"name": "night", "block": True, "is_global": True}
+    )
+    assert r.status_code == 201
+    glob = r.json()
+    assert glob["is_global"] and glob["owner_id"] is None
+
+    bob = await as_user(api, "bob")
+    r = await api.post(
+        "/api/policies", headers=bob, json={"name": "x", "is_global": True}
+    )
+    assert r.status_code == 403
+    r = await api.post("/api/policies", headers=bob, json={"name": "bob's"})
+    bobs = r.json()
+    # bob sees his and the global ones, in the order they run, and can't edit global ones
+    seen = (await api.get("/api/policies", headers=bob)).json()
+    assert [p["name"] for p in seen] == ["bob's", "night"]
+    assert [p["can_edit"] for p in seen] == [True, False]
+    r = await api.patch(f"/api/policies/{glob['id']}", headers=bob, json={"block": False})
+    assert r.status_code == 403
+    r = await api.get(f"/api/policies/{mine['id']}", headers=bob)
+    assert r.status_code == 404
+    assert len((await api.get("/api/policies?all=true")).json()) == 3
+
     assert (
-        await api.post(f"/api/stations/{sid}/policies", json={"path": "x y"})
-    ).status_code == 422
-    assert (await api.delete(f"/api/policies/{pid}")).status_code == 204
+        await api.delete(f"/api/policies/{bobs['id']}", headers=bob)
+    ).status_code == 204
+
+
+async def test_policy_dry_run(api):
+    await api.post(
+        "/api/policies",
+        json={"name": "tag wx", "match_regex": ":_", "add_tags": ["kind:wx"]},
+    )
+    await api.post(
+        "/api/policies",
+        json={
+            "name": "no wx",
+            "match_tags": ["kind:wx", "port:rf"],
+            "block": True,
+            "is_global": True,
+        },
+    )
+    test = {"tnc2": "N0CALL-13>APRS:_10090556c220s004g005t077", "tags": ["port:rf"]}
+    r = (await api.post("/api/policies/test", json=test)).json()
+    assert r["verdict"] == "drop"
+    assert r["trace"] == ["tag wx", "no wx"]
+    r = (await api.post("/api/policies/test", json=test | {"tags": []})).json()
+    assert r["verdict"] == "send" and "kind:wx" in r["tags"]
 
 
 async def test_deleting_a_user_deletes_their_stations(api):
     bob = await as_user(api, "bob")
     await api.post("/api/stations", headers=bob, json=STATION)
+    await api.post("/api/ports", headers=bob, json=PORT)
     users = (await api.get("/api/users")).json()
     bob_id = next(u["id"] for u in users if u["username"] == "bob")
     assert (await api.delete(f"/api/users/{bob_id}")).status_code == 204
     assert (await api.get("/api/stations?all=true")).json() == []
+    assert (await api.get("/api/ports")).json() == []
 
 
 async def test_manual_send_needs_a_running_station(api):
     sid = (await api.post("/api/stations", json=STATION)).json()["id"]
     r = await api.post(f"/api/stations/{sid}/send", json={"kind": "status", "text": "hi"})
     assert r.status_code == 409
-    assert (await api.get(f"/api/stations/{sid}/status")).json()["state"] == "off"
+    assert (await api.get(f"/api/stations/{sid}")).json()["status"]["state"] == "off"

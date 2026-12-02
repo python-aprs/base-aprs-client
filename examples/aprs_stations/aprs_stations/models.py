@@ -1,5 +1,5 @@
 """
-The database: users, their stations, and each station's triggers and policies.
+The database: users, ports (connections), stations, triggers and policies.
 
 Models are SQLAlchemy 2.0 dataclasses (``MappedAsDataclass``) behind async
 sessions on aiosqlite. Rows refer to their parents by id, without ORM
@@ -92,20 +92,47 @@ class ApiToken(Base):
     id: Mapped[int] = _id()
 
 
+class Port(Base):
+    """
+    A connection to the radio network: a KISS TNC or an APRS-IS login.
+
+    One task per enabled port keeps it connected, hands what it hears to
+    every station on the port, and transmits what they send. Stations are
+    attached to ports (``StationPort``) and moved between them at runtime;
+    only changing the port's own connection settings reconnects it.
+    """
+
+    __tablename__ = "port"
+
+    owner_id: Mapped[int] = _parent("user")
+    name: Mapped[str]
+    url: Mapped[str]
+    """``aprsis://host:port``, ``kiss+tcp://host:port`` or ``kiss+serial:///dev/tty...``"""
+    login: Mapped[str] = mapped_column(default="")
+    """APRS-IS: the callsign to log in as (the stations send as themselves)."""
+    passcode: Mapped[str] = mapped_column(default="-1", repr=False)
+    aprsis_filter: Mapped[str] = mapped_column(default="")
+    enabled: Mapped[bool] = mapped_column(default=True)
+    transmit: Mapped[bool] = mapped_column(default=True)
+    """False: receive only. Nothing is sent on this port."""
+    shared: Mapped[bool] = mapped_column(default=False)
+    """Other users can put their stations on it (only admins can share)."""
+    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    """Added to every packet sent on this port."""
+    created: Mapped[datetime.datetime] = mapped_column(default_factory=utcnow)
+    id: Mapped[int] = _id()
+
+
 class Station(Base):
-    """One APRS station: a callsign on a connection, with its own settings."""
+    """A virtual station: a callsign with its own settings, on one or more ports."""
 
     __tablename__ = "station"
 
     owner_id: Mapped[int] = _parent("user")
     name: Mapped[str]
     callsign: Mapped[str]
-    connection: Mapped[str]
-    """``aprsis://host:port``, ``kiss+tcp://host:port`` or ``kiss+serial:///dev/tty...``"""
-    passcode: Mapped[str] = mapped_column(default="-1", repr=False)
-    aprsis_filter: Mapped[str] = mapped_column(default="")
     path: Mapped[str] = mapped_column(default="WIDE1-1,WIDE2-1")
-    """The digipeater path for everything this station sends, unless a policy says otherwise."""
+    """The digipeater path for everything this station sends, unless a policy changes it."""
     enabled: Mapped[bool] = mapped_column(default=False)
     transmit: Mapped[bool] = mapped_column(default=True)
     """False: receive only. Nothing is sent, not even acks."""
@@ -114,8 +141,23 @@ class Station(Base):
     symbol: Mapped[str] = mapped_column(default="/-")
     """Symbol table and code, such as ``/-`` (house) or ``/>`` (car)."""
     comment: Mapped[str] = mapped_column(default="")
+    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    """Added to every packet this station sends."""
     created: Mapped[datetime.datetime] = mapped_column(default_factory=utcnow)
     id: Mapped[int] = _id()
+
+
+class StationPort(Base):
+    """A station runs on a port."""
+
+    __tablename__ = "station_port"
+
+    station_id: Mapped[int] = mapped_column(
+        ForeignKey("station.id", ondelete="CASCADE"), primary_key=True
+    )
+    port_id: Mapped[int] = mapped_column(
+        ForeignKey("port.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
 
 
 class Trigger(Base):
@@ -130,6 +172,8 @@ class Trigger(Base):
     """A name from ``actions.ACTIONS``."""
     params: Mapped[dict[str, t.Any]] = mapped_column(default_factory=dict)
     enabled: Mapped[bool] = mapped_column(default=True)
+    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    """Added to every packet this trigger sends."""
     # schedule
     interval_seconds: Mapped[int | None] = mapped_column(default=None)
     fire_on_start: Mapped[bool] = mapped_column(default=False)
@@ -152,20 +196,62 @@ class Trigger(Base):
 
 
 class Policy(Base):
-    """A transmit rule for one packet type (or ``any``)."""
+    """
+    A rule for outgoing packets, matched on their tags.
+
+    Conditions: every tag pattern in ``match_tags`` matches one of the
+    packet's tags (``!`` in front: none does), ``match_regex`` is found in
+    the packet's TNC2 text, and now is within the schedule. Each condition
+    left empty matches anything. A matching policy applies its effects:
+    tags, path, block, throttle. See ``policies`` for how they cascade.
+
+    A user's policy (``owner_id`` set) only sees packets tagged with its
+    owner (``user:<name>``). A global policy (``owner_id`` None, admins
+    only) sees every packet, after the user policies.
+    """
 
     __tablename__ = "policy"
 
-    station_id: Mapped[int] = _parent("station")
-    packet_type: Mapped[PacketType] = mapped_column(default=PacketType.ANY)
-    path: Mapped[str | None] = mapped_column(default=None)
-    """Send this packet type on this path instead of the station's."""
-    min_interval_seconds: Mapped[float] = mapped_column(default=0.0)
-    """At most one packet of this type per interval (0: no limit)."""
-    over_limit: Mapped[OverLimit] = mapped_column(default=OverLimit.DROP)
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey("user.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str]
+    position: Mapped[int] = mapped_column(default=0)
+    """Policies are tried in this order (then by id)."""
     enabled: Mapped[bool] = mapped_column(default=True)
+    # conditions
+    match_tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    match_regex: Mapped[str] = mapped_column(default="")
+    days: Mapped[str] = mapped_column(default="")
+    """Days it's active, such as ``mon,tue,sat``; empty: every day."""
+    start_time: Mapped[str] = mapped_column(default="")
+    end_time: Mapped[str] = mapped_column(default="")
+    """``HH:MM`` local time; the window can cross midnight. Empty: all day."""
+    # effects
+    add_tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    remove_tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    set_path: Mapped[str | None] = mapped_column(default=None)
+    block: Mapped[bool] = mapped_column(default=False)
+    """Drop the packet."""
+    min_interval_seconds: Mapped[float] = mapped_column(default=0.0)
+    """At most one matching packet per interval (0: no limit)."""
+    throttle_by: Mapped[str] = mapped_column(default="")
+    """A tag name, such as ``src`` or ``port``: one limit per value. Empty: one for all."""
+    over_limit: Mapped[OverLimit] = mapped_column(default=OverLimit.DROP)
     note: Mapped[str] = mapped_column(default="")
     id: Mapped[int] = _id()
+
+
+class ThrottleMark(Base):
+    """When a throttle last let a packet through, so limits survive a restart."""
+
+    __tablename__ = "throttle_mark"
+
+    policy_id: Mapped[int] = mapped_column(
+        ForeignKey("policy.id", ondelete="CASCADE"), primary_key=True
+    )
+    key: Mapped[str] = mapped_column(primary_key=True)
+    at: Mapped[datetime.datetime]
 
 
 class TriggerRun(Base):
@@ -186,28 +272,40 @@ class TriggerRun(Base):
 
 
 class PacketLog(Base):
-    """A packet a station heard or sent."""
+    """A packet heard on a port, or sent (or held back) by a station on a port."""
 
     __tablename__ = "packet_log"
-    __table_args__ = (Index("ix_packet_log_station_at", "station_id", "at"),)
+    __table_args__ = (
+        Index("ix_packet_log_station_at", "station_id", "at"),
+        Index("ix_packet_log_port_at", "port_id", "at"),
+    )
 
-    station_id: Mapped[int] = _parent("station")
     direction: Mapped[str]
     """``rx``, ``tx``, or ``held`` (stopped or deferred by a policy)."""
     tnc2: Mapped[str]
     packet_type: Mapped[PacketType]
     source: Mapped[str]
+    port_id: Mapped[int | None] = mapped_column(
+        ForeignKey("port.id", ondelete="CASCADE"), default=None
+    )
+    station_id: Mapped[int | None] = mapped_column(
+        ForeignKey("station.id", ondelete="CASCADE"), default=None
+    )
+    """The station that sent it (None for packets heard)."""
+    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    detail: Mapped[str] = mapped_column(default="")
+    """The policies that ran on it, or why it was held."""
     at: Mapped[datetime.datetime] = mapped_column(default_factory=utcnow)
     id: Mapped[int] = _id()
 
 
 class HeardPosition(Base):
-    """The last position a station heard from each callsign."""
+    """The last position heard on a port from each callsign (or object)."""
 
     __tablename__ = "heard_position"
-    __table_args__ = (UniqueConstraint("station_id", "callsign"),)
+    __table_args__ = (UniqueConstraint("port_id", "callsign"),)
 
-    station_id: Mapped[int] = _parent("station")
+    port_id: Mapped[int] = _parent("port")
     callsign: Mapped[str]
     latitude: Mapped[float]
     longitude: Mapped[float]

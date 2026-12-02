@@ -6,6 +6,7 @@ nothing a script with a token couldn't.
 
 import dataclasses
 import functools
+import re
 import typing as t
 
 import reflex as rx
@@ -14,6 +15,9 @@ from .web import ApiError, request
 
 STATE_COLORS = {
     "connected": "green",
+    "on the air": "green",
+    "waiting": "amber",
+    "no ports": "gray",
     "connecting": "amber",
     "reconnecting": "amber",
     "error": "red",
@@ -84,19 +88,40 @@ class StationRow:
     id: int = 0
     name: str = ""
     callsign: str = ""
-    connection: str = ""
+    ports: str = ""
+    """The names of its ports."""
     enabled: bool = False
     transmit: bool = True
     path: str = ""
+    tags: str = ""
+    state: str = "off"
+    color: str = "gray"
+    since: str = ""
+    rx: int = 0
+    tx: int = 0
+    held: int = 0
+    deferred: int = 0
+    last_rx: str = ""
+
+
+@dataclasses.dataclass
+class PortRow:
+    id: int = 0
+    name: str = ""
+    url: str = ""
+    login: str = ""
     owner: str = ""
+    enabled: bool = True
+    transmit: bool = True
+    shared: bool = False
+    tags: str = ""
+    can_edit: bool = False
     state: str = "off"
     color: str = "gray"
     since: str = ""
     last_error: str = ""
     rx: int = 0
     tx: int = 0
-    held: int = 0
-    deferred: int = 0
     last_rx: str = ""
 
 
@@ -110,6 +135,7 @@ class TriggerRow:
     enabled: bool = True
     when: str = ""
     """In words: 'every 6 h', or 'message from N0CALL-* matching ^ping'."""
+    tags: str = ""
     last_fired: str = ""
     fire_count: int = 0
 
@@ -117,11 +143,13 @@ class TriggerRow:
 @dataclasses.dataclass
 class PolicyRow:
     id: int = 0
-    packet_type: str = ""
-    path: str = ""
-    limit: str = ""
+    name: str = ""
+    owner: str = ""
+    is_global: bool = False
     enabled: bool = True
+    summary: str = ""
     note: str = ""
+    can_edit: bool = False
 
 
 @dataclasses.dataclass
@@ -139,6 +167,9 @@ class PacketRow:
     direction: str = ""
     packet_type: str = ""
     tnc2: str = ""
+    port: str = ""
+    tags: str = ""
+    detail: str = ""
     at: str = ""
 
 
@@ -149,6 +180,7 @@ class HeardRow:
     longitude: str = ""
     comment: str = ""
     symbol: str = ""
+    port: str = ""
     heard_at: str = ""
     map_url: str = ""
 
@@ -246,22 +278,21 @@ class AuthState(rx.State):
         return rx.redirect("/login")
 
 
-def _station_row(s: dict, status: dict | None, owner: str = "") -> StationRow:
-    status = status or {}
+def _station_row(s: dict, port_names: dict[int, str]) -> StationRow:
+    status = s.get("status") or {}
     state = status.get("state", "off")
     return StationRow(
         id=s["id"],
         name=s["name"],
         callsign=s["callsign"],
-        connection=s["connection"],
+        ports=", ".join(port_names.get(p, f"#{p}") for p in s["port_ids"]) or "no ports",
         enabled=s["enabled"],
         transmit=s["transmit"],
         path=s["path"],
-        owner=owner,
+        tags=" ".join(s["tags"]),
         state=state,
         color=STATE_COLORS.get(state, "gray"),
         since=_str(status.get("since")),
-        last_error=status.get("last_error", ""),
         rx=status.get("rx", 0),
         tx=status.get("tx", 0),
         held=status.get("held", 0),
@@ -270,34 +301,71 @@ def _station_row(s: dict, status: dict | None, owner: str = "") -> StationRow:
     )
 
 
+def _port_row(p: dict) -> PortRow:
+    status = p.get("status") or {}
+    state = status.get("state", "off")
+    return PortRow(
+        id=p["id"],
+        name=p["name"],
+        url=p["url"],
+        login=p["login"],
+        owner=p["owner"],
+        enabled=p["enabled"],
+        transmit=p["transmit"],
+        shared=p["shared"],
+        tags=" ".join(p["tags"]),
+        can_edit=p["can_edit"],
+        state=state,
+        color=STATE_COLORS.get(state, "gray"),
+        since=_str(status.get("since")),
+        last_error=status.get("last_error", ""),
+        rx=status.get("rx", 0),
+        tx=status.get("tx", 0),
+        last_rx=_str(status.get("last_rx")),
+    )
+
+
 STATION_FORM = {
     "name": "",
     "callsign": "",
-    "connection": "aprsis://rotate.aprs2.net:14580",
-    "passcode": "-1",
-    "aprsis_filter": "",
     "path": "WIDE1-1,WIDE2-1",
     "latitude": "",
     "longitude": "",
     "symbol": "/-",
     "comment": "",
     "transmit": "true",
+    "tags": "",
 }
 
 
-def _station_body(form: dict[str, str]) -> dict[str, t.Any]:
+def _split_tags(text: str) -> list[str]:
+    """Tags typed in a field, separated by commas or spaces."""
+    return [tag for tag in re.split(r"[,\s]+", text) if tag]
+
+
+def _station_body(form: dict[str, str], port_ids: list[int]) -> dict[str, t.Any]:
     body: dict[str, t.Any] = {k: v.strip() for k, v in form.items() if k in STATION_FORM}
     for key in ("latitude", "longitude"):
         body[key] = float(body[key]) if body.get(key) else None
     body["transmit"] = form.get("transmit", "true") == "true"
+    body["tags"] = (
+        _split_tags(form.get("tags", "")) if form.get("tags", "").strip() else None
+    )
+    body["port_ids"] = port_ids
     return body
+
+
+async def _port_choices(state: "AuthState") -> list[PortRow]:
+    return [_port_row(p) for p in await state.api("GET", "/api/ports")]
 
 
 class StationsState(AuthState):
     """The dashboard: the user's stations, and switching them on and off."""
 
     stations: list[StationRow] = []
+    ports: list[PortRow] = []
     new_station: dict[str, str] = dict(STATION_FORM)
+    new_ports: list[int] = []
     new_open: bool = False
 
     @rx.event
@@ -305,9 +373,11 @@ class StationsState(AuthState):
     async def load(self):
         if not self.token:
             return
-        stations = await self.api("GET", "/api/stations")
-        status = {s["station_id"]: s for s in await self.api("GET", "/api/status")}
-        self.stations = [_station_row(s, status.get(s["id"])) for s in stations]
+        self.ports = await _port_choices(self)
+        names = {p.id: p.name for p in self.ports}
+        self.stations = [
+            _station_row(s, names) for s in await self.api("GET", "/api/stations")
+        ]
 
     @rx.event
     @handles_api_errors
@@ -320,16 +390,21 @@ class StationsState(AuthState):
         self.new_station[key] = _form_value(value)
 
     @rx.event
+    def set_new_port(self, port_id: int, on: bool):
+        self.new_ports = _toggled(self.new_ports, port_id, on)
+
+    @rx.event
     def set_new_open(self, value: bool):
         self.new_open = value
         if value:
             self.new_station = dict(STATION_FORM)
+            self.new_ports = [p.id for p in self.ports[:1]]
 
     @rx.event
     @handles_api_errors
     async def create(self):
         try:
-            body = _station_body(self.new_station)
+            body = _station_body(self.new_station, self.new_ports)
         except ValueError:
             return rx.toast.error("latitude and longitude are numbers, like 47.6062")
         station = await self.api("POST", "/api/stations", json=body)
@@ -337,14 +412,20 @@ class StationsState(AuthState):
         return rx.redirect(f"/station/{station['id']}")
 
 
+def _toggled(ids: list[int], item: int, on: bool) -> list[int]:
+    ids = [i for i in ids if i != item]
+    return sorted([*ids, item]) if on else ids
+
+
 class StationState(AuthState):
-    """One station's page: its status, triggers, policies, logs and settings."""
+    """One station's page: its status, triggers, logs and settings."""
 
     station_id: int = 0
     station: StationRow = StationRow()
     settings: dict[str, str] = {}
+    ports: list[PortRow] = []
+    station_ports: list[int] = []
     triggers: list[TriggerRow] = []
-    policies: list[PolicyRow] = []
     runs: list[RunRow] = []
     packets: list[PacketRow] = []
     heard: list[HeardRow] = []
@@ -357,11 +438,6 @@ class StationState(AuthState):
     trigger_id: int = 0
     trigger: dict[str, str] = {}
     params: list[ParamRow] = []
-
-    # the policy dialog
-    policy_open: bool = False
-    policy_id: int = 0
-    policy: dict[str, str] = {}
 
     # sending by hand
     send_kind: str = "message"
@@ -395,20 +471,29 @@ class StationState(AuthState):
         except ValueError:
             return rx.redirect("/")
         self.actions = await self.api("GET", "/api/actions")
+        self.ports = await _port_choices(self)
         s = await self.api("GET", f"/api/stations/{self.station_id}")
         self.settings = {
-            k: ("true" if v is True else "false" if v is False else _str(v))
+            k: (
+                "true"
+                if v is True
+                else "false"
+                if v is False
+                else ", ".join(v)
+                if isinstance(v, list)
+                else _str(v)
+            )
             for k, v in s.items()
             if k in STATION_FORM
         }
+        self.station_ports = list(s["port_ids"])
         await self._refresh(s)
 
     async def _refresh(self, s: dict | None = None):
         sid = self.station_id
         if s is None:
             s = await self.api("GET", f"/api/stations/{sid}")
-        status = await self.api("GET", f"/api/stations/{sid}/status")
-        self.station = _station_row(s, status)
+        self.station = _station_row(s, {p.id: p.name for p in self.ports})
         labels = {a["name"]: a["label"] for a in self.actions}
         self.triggers = [
             TriggerRow(
@@ -419,30 +504,17 @@ class StationState(AuthState):
                 action_label=labels.get(tr["action"], tr["action"]),
                 enabled=tr["enabled"],
                 when=_when(tr),
+                tags=" ".join(tr["tags"]),
                 last_fired=_str(tr["last_fired"]),
                 fire_count=tr["fire_count"],
             )
             for tr in await self.api("GET", f"/api/stations/{sid}/triggers")
         ]
-        self.policies = [
-            PolicyRow(
-                id=p["id"],
-                packet_type=p["packet_type"],
-                path=p["path"] or "",
-                limit=(
-                    f"1 per {_seconds(p['min_interval_seconds'])}, then {p['over_limit']}"
-                    if p["min_interval_seconds"]
-                    else ""
-                ),
-                enabled=p["enabled"],
-                note=p["note"],
-            )
-            for p in await self.api("GET", f"/api/stations/{sid}/policies")
-        ]
         await self._refresh_logs()
 
     async def _refresh_logs(self):
         sid = self.station_id
+        names = {p.id: p.name for p in self.ports}
         self.runs = [
             RunRow(
                 id=r["id"],
@@ -464,6 +536,9 @@ class StationState(AuthState):
                 direction=p["direction"],
                 packet_type=p["packet_type"],
                 tnc2=p["tnc2"],
+                port=names.get(p["port_id"], "") if p["port_id"] else "",
+                tags=" ".join(p["tags"]),
+                detail=p["detail"],
                 at=p["at"],
             )
             for p in await self.api("GET", f"/api/stations/{sid}/packets", params=params)
@@ -475,6 +550,7 @@ class StationState(AuthState):
                 longitude=f"{h['longitude']:.4f}",
                 comment=h["comment"],
                 symbol=h["symbol"],
+                port=names.get(h["port_id"], ""),
                 heard_at=h["heard_at"],
                 map_url=f"https://www.openstreetmap.org/?mlat={h['latitude']:.5f}"
                 f"&mlon={h['longitude']:.5f}#map=14/{h['latitude']:.5f}/{h['longitude']:.5f}",
@@ -490,19 +566,8 @@ class StationState(AuthState):
         """Polled every few seconds while the page is open."""
         if not self.token or not self.station_id:
             return
-        status = await self.api("GET", f"/api/stations/{self.station_id}/status")
-        self.station = _station_row(
-            {
-                "id": self.station.id,
-                "name": self.station.name,
-                "callsign": self.station.callsign,
-                "connection": self.station.connection,
-                "enabled": self.station.enabled,
-                "transmit": self.station.transmit,
-                "path": self.station.path,
-            },
-            status,
-        )
+        s = await self.api("GET", f"/api/stations/{self.station_id}")
+        self.station = _station_row(s, {p.id: p.name for p in self.ports})
         await self._refresh_logs()
 
     @rx.event
@@ -531,11 +596,23 @@ class StationState(AuthState):
 
     @rx.event
     @handles_api_errors
+    async def set_port(self, port_id: int, on: bool):
+        """Move the station onto or off a port right away (nothing reconnects)."""
+        ports = _toggled(self.station_ports, port_id, on)
+        s = await self.api(
+            "PATCH", f"/api/stations/{self.station_id}", json={"port_ids": ports}
+        )
+        self.station_ports = list(s["port_ids"])
+        await self._refresh(s)
+
+    @rx.event
+    @handles_api_errors
     async def save_settings(self):
         try:
-            body = _station_body(self.settings)
+            body = _station_body(self.settings, self.station_ports)
         except ValueError:
             return rx.toast.error("latitude and longitude are numbers, like 47.6062")
+        body["tags"] = body["tags"] or []
         s = await self.api("PATCH", f"/api/stations/{self.station_id}", json=body)
         await self._refresh(s)
         return rx.toast.success("Saved")
@@ -579,6 +656,7 @@ class StationState(AuthState):
             "match_text": "",
             "within_km": "",
             "cooldown_seconds": "60",
+            "tags": "",
         }
         self.params = self._params_for(self.trigger["action"], {})
         self.trigger_open = True
@@ -602,6 +680,7 @@ class StationState(AuthState):
             "match_text": tr["match_text"],
             "within_km": _str(tr["within_km"]),
             "cooldown_seconds": _str(tr["cooldown_seconds"]),
+            "tags": ", ".join(tr["tags"]),
         }
         self.params = self._params_for(tr["action"], tr["params"])
         self.trigger_open = True
@@ -660,6 +739,8 @@ class StationState(AuthState):
             "cooldown_seconds": cooldown,
             "params": {p.name: p.value for p in self.params},
         }
+        if tr["tags"].strip() or self.trigger_id:
+            body["tags"] = _split_tags(tr["tags"])
         if self.trigger_id:
             await self.api("PATCH", f"/api/triggers/{self.trigger_id}", json=body)
         else:
@@ -687,79 +768,6 @@ class StationState(AuthState):
         if run["ok"]:
             return rx.toast.success(run["detail"])
         return rx.toast.warning(run["detail"], close_button=True)
-
-    # -- policies --
-
-    @rx.event
-    def new_policy(self):
-        self.policy_id = 0
-        self.policy = {
-            "packet_type": "status",
-            "path": "",
-            "min_interval_seconds": "600",
-            "over_limit": "drop",
-            "enabled": "true",
-            "note": "",
-        }
-        self.policy_open = True
-
-    @rx.event
-    @handles_api_errors
-    async def edit_policy(self, policy_id: int):
-        p = await self.api("GET", f"/api/policies/{policy_id}")
-        self.policy_id = policy_id
-        self.policy = {
-            "packet_type": p["packet_type"],
-            "path": p["path"] or "",
-            "min_interval_seconds": f"{p['min_interval_seconds']:g}",
-            "over_limit": p["over_limit"],
-            "enabled": "true" if p["enabled"] else "false",
-            "note": p["note"],
-        }
-        self.policy_open = True
-
-    @rx.event
-    def set_policy_open(self, value: bool):
-        self.policy_open = value
-
-    @rx.event
-    def set_policy_field(self, key: str, value: str | bool):
-        self.policy[key] = _form_value(value)
-
-    @rx.event
-    @handles_api_errors
-    async def save_policy(self):
-        p = self.policy
-        try:
-            interval = float(p["min_interval_seconds"] or 0)
-        except ValueError:
-            return rx.toast.error("the interval is a number of seconds")
-        body = {
-            "packet_type": p["packet_type"],
-            "path": p["path"].strip() or None,
-            "min_interval_seconds": interval,
-            "over_limit": p["over_limit"],
-            "enabled": p["enabled"] == "true",
-            "note": p["note"],
-        }
-        if self.policy_id:
-            await self.api("PATCH", f"/api/policies/{self.policy_id}", json=body)
-        else:
-            await self.api("POST", f"/api/stations/{self.station_id}/policies", json=body)
-        self.policy_open = False
-        await self._refresh()
-
-    @rx.event
-    @handles_api_errors
-    async def toggle_policy(self, policy_id: int, enabled: bool):
-        await self.api("PATCH", f"/api/policies/{policy_id}", json={"enabled": enabled})
-        await self._refresh()
-
-    @rx.event
-    @handles_api_errors
-    async def delete_policy(self, policy_id: int):
-        await self.api("DELETE", f"/api/policies/{policy_id}")
-        await self._refresh()
 
     # -- sending by hand --
 
@@ -906,3 +914,272 @@ class AdminState(AuthState):
         await self.api("DELETE", f"/api/me/tokens/{token_id}")
         self.new_token = ""
         await self.load()
+
+
+PORT_FORM = {
+    "name": "",
+    "url": "kiss+tcp://localhost:8001",
+    "login": "",
+    "passcode": "-1",
+    "aprsis_filter": "",
+    "transmit": "true",
+    "shared": "false",
+    "tags": "",
+}
+
+
+class PortsState(AuthState):
+    """Ports: the connections stations run on."""
+
+    ports: list[PortRow] = []
+    port_open: bool = False
+    port_id: int = 0
+    port: dict[str, str] = dict(PORT_FORM)
+
+    @rx.event
+    @handles_api_errors
+    async def load(self):
+        if not self.token:
+            return
+        self.ports = await _port_choices(self)
+
+    @rx.event
+    @handles_api_errors
+    async def toggle(self, port_id: int, enabled: bool):
+        await self.api("PATCH", f"/api/ports/{port_id}", json={"enabled": enabled})
+        await self.load()
+
+    @rx.event
+    def new_port(self):
+        self.port_id = 0
+        self.port = dict(PORT_FORM)
+        self.port_open = True
+
+    @rx.event
+    @handles_api_errors
+    async def edit_port(self, port_id: int):
+        p = await self.api("GET", f"/api/ports/{port_id}")
+        self.port_id = port_id
+        self.port = {
+            k: (
+                "true"
+                if p[k] is True
+                else "false"
+                if p[k] is False
+                else ", ".join(p[k])
+                if isinstance(p[k], list)
+                else _str(p[k])
+            )
+            for k in PORT_FORM
+        }
+        self.port_open = True
+
+    @rx.event
+    def set_port_open(self, value: bool):
+        self.port_open = value
+
+    @rx.event
+    def set_field(self, key: str, value: str | bool):
+        self.port[key] = _form_value(value)
+
+    @rx.event
+    @handles_api_errors
+    async def save(self):
+        f = self.port
+        body: dict[str, t.Any] = {
+            k: f[k].strip() for k in ("name", "url", "login", "passcode", "aprsis_filter")
+        }
+        body["transmit"] = f["transmit"] == "true"
+        body["shared"] = f["shared"] == "true"
+        if f["tags"].strip() or self.port_id:
+            body["tags"] = _split_tags(f["tags"])
+        if self.port_id:
+            await self.api("PATCH", f"/api/ports/{self.port_id}", json=body)
+        else:
+            await self.api("POST", "/api/ports", json=body)
+        self.port_open = False
+        await self.load()
+
+    @rx.event
+    @handles_api_errors
+    async def delete(self, port_id: int):
+        await self.api("DELETE", f"/api/ports/{port_id}")
+        await self.load()
+
+
+POLICY_FORM = {
+    "name": "",
+    "is_global": "false",
+    "enabled": "true",
+    "match_tags": "",
+    "match_regex": "",
+    "days": "",
+    "start_time": "",
+    "end_time": "",
+    "add_tags": "",
+    "remove_tags": "",
+    "change_path": "false",
+    "set_path": "",
+    "block": "false",
+    "min_interval_seconds": "0",
+    "throttle_by": "",
+    "over_limit": "drop",
+    "note": "",
+}
+
+
+class PoliciesState(AuthState):
+    """The user's policies and the global ones, in the order they run."""
+
+    policies: list[PolicyRow] = []
+    policy_open: bool = False
+    policy_id: int = 0
+    policy: dict[str, str] = dict(POLICY_FORM)
+    test_tnc2: str = "N0CALL-9>APRS:>on the air"
+    test_tags: str = "type:status station:Mobile"
+    test_result: str = ""
+
+    @rx.event
+    @handles_api_errors
+    async def load(self):
+        if not self.token:
+            return
+        self.policies = [
+            PolicyRow(
+                id=p["id"],
+                name=p["name"],
+                owner=p["owner"],
+                is_global=p["is_global"],
+                enabled=p["enabled"],
+                summary=p["summary"],
+                note=p["note"],
+                can_edit=p["can_edit"],
+            )
+            for p in await self.api("GET", "/api/policies")
+        ]
+
+    @rx.event
+    def new_policy(self, is_global: bool = False):
+        self.policy_id = 0
+        self.policy = dict(POLICY_FORM) | {"is_global": "true" if is_global else "false"}
+        self.policy_open = True
+
+    @rx.event
+    @handles_api_errors
+    async def edit_policy(self, policy_id: int):
+        p = await self.api("GET", f"/api/policies/{policy_id}")
+        self.policy_id = policy_id
+        form = {}
+        for key in POLICY_FORM:
+            value = p.get(key)
+            if isinstance(value, bool):
+                form[key] = "true" if value else "false"
+            elif isinstance(value, list):
+                form[key] = ", ".join(value)
+            elif isinstance(value, float):
+                form[key] = f"{value:g}"
+            else:
+                form[key] = _str(value)
+        form["change_path"] = "true" if p["set_path"] is not None else "false"
+        self.policy = form
+        self.policy_open = True
+
+    @rx.event
+    def set_policy_open(self, value: bool):
+        self.policy_open = value
+
+    @rx.event
+    def set_field(self, key: str, value: str | bool):
+        self.policy[key] = _form_value(value)
+
+    @rx.event
+    @handles_api_errors
+    async def save(self):
+        f = self.policy
+        try:
+            interval = float(f["min_interval_seconds"] or 0)
+        except ValueError:
+            return rx.toast.error("the throttle interval is a number of seconds")
+        body: dict[str, t.Any] = {
+            "name": f["name"].strip(),
+            "enabled": f["enabled"] == "true",
+            "match_tags": _split_tags(f["match_tags"]),
+            "match_regex": f["match_regex"],
+            "days": f["days"].strip(),
+            "start_time": f["start_time"].strip(),
+            "end_time": f["end_time"].strip(),
+            "add_tags": _split_tags(f["add_tags"]),
+            "remove_tags": _split_tags(f["remove_tags"]),
+            "set_path": f["set_path"].strip() if f["change_path"] == "true" else None,
+            "block": f["block"] == "true",
+            "min_interval_seconds": interval,
+            "throttle_by": f["throttle_by"].strip(),
+            "over_limit": f["over_limit"],
+            "note": f["note"],
+        }
+        if self.policy_id:
+            await self.api("PATCH", f"/api/policies/{self.policy_id}", json=body)
+        else:
+            body["is_global"] = f["is_global"] == "true"
+            body["position"] = len(self.policies) * 10
+            await self.api("POST", "/api/policies", json=body)
+        self.policy_open = False
+        await self.load()
+
+    @rx.event
+    @handles_api_errors
+    async def toggle(self, policy_id: int, enabled: bool):
+        await self.api("PATCH", f"/api/policies/{policy_id}", json={"enabled": enabled})
+        await self.load()
+
+    @rx.event
+    @handles_api_errors
+    async def delete(self, policy_id: int):
+        await self.api("DELETE", f"/api/policies/{policy_id}")
+        await self.load()
+
+    @rx.event
+    @handles_api_errors
+    async def move(self, policy_id: int, step: int):
+        """Move a policy up (-1) or down (1) among its own scope."""
+        row = next((p for p in self.policies if p.id == policy_id), None)
+        if row is None:
+            return
+        scope = [
+            p
+            for p in self.policies
+            if p.is_global == row.is_global and p.owner == row.owner
+        ]
+        i = scope.index(row)
+        j = i + step
+        if not 0 <= j < len(scope):
+            return
+        scope[i], scope[j] = scope[j], scope[i]
+        for position, p in enumerate(scope):
+            await self.api(
+                "PATCH", f"/api/policies/{p.id}", json={"position": position * 10}
+            )
+        await self.load()
+
+    @rx.event
+    def set_test_tnc2(self, value: str):
+        self.test_tnc2 = value
+
+    @rx.event
+    def set_test_tags(self, value: str):
+        self.test_tags = value
+
+    @rx.event
+    @handles_api_errors
+    async def run_test(self):
+        r = await self.api(
+            "POST",
+            "/api/policies/test",
+            json={"tnc2": self.test_tnc2, "tags": _split_tags(self.test_tags)},
+        )
+        ran = " → ".join(r["trace"]) or "no policy matched"
+        outcome = {"send": "sent", "drop": "dropped", "defer": "deferred"}[r["verdict"]]
+        self.test_result = (
+            f"{outcome.upper()}{': ' + r['reason'] if r['reason'] else ''}\n"
+            f"policies: {ran}\npacket: {r['tnc2']}\ntags: {' '.join(r['tags'])}"
+        )

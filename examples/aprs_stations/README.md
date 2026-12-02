@@ -17,10 +17,19 @@ a [Reflex](https://reflex.dev) web UI on top of it.
 * **Users.** Each user manages their own stations. The first account is an
   admin, who adds the others (a club's members, say). Admins can open
   anyone's station.
-* **Stations.** A callsign on a connection (`aprsis://`, `kiss+tcp://` or
-  `kiss+serial://`) with its own path, position, symbol and beacon comment.
-  Switch each one on and off on its own; they all run at the same time.
-  A station can be *receive only*: then it sends nothing, not even acks.
+* **Ports.** A port is one connection: a KISS TNC (`kiss+tcp://` for Dire
+  Wolf, `kiss+serial://` for a hardware TNC) or an APRS-IS login
+  (`aprsis://`). Each port is one task that stays connected while it's on,
+  reads everything it hears and hands it to the stations on it, and sends
+  what they send. Only changing a port's connection, login, passcode or
+  filter reconnects it. An admin can mark a port *shared* so every user's
+  stations can run on it (the club's digi TNC, say).
+* **Stations.** A virtual station: a callsign with its own path, position,
+  symbol, beacon comment and triggers, running on one or more ports. It
+  hears what all its ports hear and sends on all of them. Switch each
+  station on and off on its own, and move it between ports while it runs;
+  nothing reconnects. A station can be *receive only*: then it sends
+  nothing, not even acks.
 * **Triggers.** *Every T do Y* (a schedule) or *when I hear X do Z* (an
   event: a message to the station, a position, a status, or any packet,
   filtered by sender glob, a regex on the text, and distance from the
@@ -37,20 +46,42 @@ a [Reflex](https://reflex.dev) web UI on top of it.
   the trigger's regex. `^where (?P<who>\S+)` makes `{who}` available.
   Position lookups add `{pos_call}`, `{pos_lat}`, `{pos_lon}`, `{pos_age}`,
   `{pos_time}`, `{pos_comment}` and `{pos_map}`.
-* **Policies.** Rules for everything a station sends, acks and message
-  retries included: a path per packet type ("statuses go out on WIDE1-2"),
-  and at most one packet of a type per interval, dropping or deferring the
-  rest ("no more than one status every 10 minutes"). A limit on `any` never
-  stops the station from acking messages; add an `ack` policy for that.
-  Limits count packets sent before a restart.
-* **Logs.** Every packet heard, sent and held back by a policy, each
+* **Tags.** Every packet a station sends carries tags from where it came
+  from: `type:status`, `src:N0CALL-9`, `dest:APZ069` (or the addressee of a
+  message), `station:Mobile`, `port:Dire Wolf` and `port:kiss+tcp://...`,
+  `user:alice`, `origin:trigger` or `origin:manual`, `trigger:Beacon`, plus
+  the static tags set on its station, port and trigger. Those default to
+  `user:<whoever made it>`.
+* **Policies.** Ordered rules that run on every packet right before it is
+  sent, acks and message retries included. A policy matches on tags (all of
+  them; globs like `port:*serial*` and `!tag` work), a regex on the packet's
+  TNC2 text, and a schedule (days and a time window). When it matches it can
+  add and remove tags, set the path ("statuses from Mobile go out on
+  WIDE1-2"), block the packet, or throttle it: at most one per interval,
+  counted per value of a tag (`station`, `port`, ...) and dropping or
+  deferring the rest. Limits count packets sent before a restart.
+
+  Policies cascade. Each policy runs at most once per packet; when one
+  changes the packet (a tag, the path), the policies that haven't run yet
+  get another look, so one policy can tag packets for others to act on.
+  A user's policies apply to packets tagged with their `user:` tag (every
+  station, port and trigger they own, unless they change its tags) and run
+  first, in their order. Then the global policies run on every packet on
+  every port; only admins make those. Each sent or held packet in the log
+  shows its tags and which policies ran. The Policies page can try a packet
+  against them without sending it.
+* **Logs.** Every packet heard (and on which port), sent and held back by a policy, each
   trigger's runs and what came of them, and the last position heard from
   every station and object.
 
-Changes apply while a station runs. Only changing its callsign, connection,
-passcode or filter reconnects it.
+Changes apply while everything runs. Only changing a port's connection
+reconnects it.
 
 ![A station's activity](screenshot-activity.png)
+
+![Policies](screenshot-policies.png)
+
+![Ports](screenshot-ports.png)
 
 ![A station's triggers](screenshot-triggers.png)
 
@@ -103,7 +134,8 @@ stations itself.
 
 ### Trying it without a radio
 
-Run the local APRS-IS relay and make a station on `aprsis://localhost:14588`:
+Run the local APRS-IS relay, make a port on `aprsis://localhost:14588`
+(login `N0CALL`, passcode `13023`), and a station on that port:
 
 ```
 uv run python -m base_aprs_client.simulator &
@@ -115,12 +147,12 @@ Then talk to it from another terminal with the chat example
 
 ### Notes
 
-* Several stations can share one Dire Wolf: each opens its own KISS TCP
-  connection, and Dire Wolf gives every client what it hears. A serial
-  TNC can only be used by one station.
+* Any number of stations can run on one port, serial TNCs included, since
+  the port holds the one connection. A station on several ports (an RF TNC
+  and APRS-IS, say) hears a packet that arrives on both once.
 * APRS-IS needs a passcode for your callsign to transmit; `-1` only listens.
   For an event trigger or a position lookup to see a station over APRS-IS,
-  the station's filter must let it through (`b/N0CALL-*` for a buddy).
+  the port's filter must let it through (`b/N0CALL-*` for a buddy).
 * Twilio and webhooks need internet access; without it their runs fail and
   say why in the activity log.
 * Secret action parameters (the Twilio auth token) read back as
@@ -132,9 +164,11 @@ Then talk to it from another terminal with the chat example
 ## The code
 
 * `aprs_stations/models.py`: the database (SQLAlchemy dataclass models on aiosqlite)
-* `aprs_stations/runtime.py`: runs the stations, fires triggers, applies policies
+* `aprs_stations/runtime.py`: runs the ports and stations, fires triggers, sends through the policies
+* `aprs_stations/policies.py`: tag matching and the policy cascade
+* `aprs_stations/packets.py`: classifying packets and reading their fields
 * `aprs_stations/actions.py`: what triggers can do. Add an action there
 * `aprs_stations/api.py`: the REST API
 * `aprs_stations/state.py`, `aprs_stations/aprs_stations.py`: the web UI
 
-`uv run pytest` runs the tests: the API, and stations on the APRS-IS simulator.
+`uv run pytest` runs the tests: the API, the policy engine, and ports and stations on the APRS-IS simulator.

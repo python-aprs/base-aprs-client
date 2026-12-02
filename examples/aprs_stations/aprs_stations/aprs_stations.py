@@ -4,14 +4,16 @@ import reflex as rx
 
 from .state import (
     EVENT_TYPES,
-    PACKET_TYPES,
     SYMBOLS,
     AdminState,
     AuthState,
     HeardRow,
     PacketRow,
     ParamRow,
+    PoliciesState,
     PolicyRow,
+    PortRow,
+    PortsState,
     RunRow,
     StationRow,
     StationsState,
@@ -84,6 +86,8 @@ def nav() -> rx.Component:
         ),
         rx.spacer(),
         rx.link("Stations", href="/"),
+        rx.link("Ports", href="/ports"),
+        rx.link("Policies", href="/policies"),
         rx.link(
             rx.cond(AuthState.is_admin, "Users & account", "Account"), href="/account"
         ),
@@ -172,11 +176,7 @@ def station_card(s: StationRow) -> rx.Component:
                 spacing="2",
                 wrap="wrap",
             ),
-            rx.text(s.connection, size="1", color_scheme="gray", trim="both"),
-            rx.cond(
-                s.last_error != "",
-                rx.text(s.last_error, size="1", color_scheme="red"),
-            ),
+            rx.text("on " + s.ports, size="1", color_scheme="gray", trim="both"),
             rx.hstack(
                 rx.text("RX " + s.rx.to(str), size="2"),
                 rx.text("TX " + s.tx.to(str), size="2"),
@@ -205,6 +205,11 @@ def new_station_dialog() -> rx.Component:
             rx.dialog.title("New station"),
             rx.vstack(
                 station_fields(f, set_),
+                port_picker(
+                    StationsState.ports,
+                    StationsState.new_ports,
+                    StationsState.set_new_port,
+                ),
                 rx.hstack(
                     rx.dialog.close(
                         rx.button("Cancel", variant="soft", color_scheme="gray")
@@ -232,28 +237,9 @@ def station_fields(f: rx.Var, set_) -> rx.Component:
             width="100%",
         ),
         labeled(
-            "Connection",
-            text_field(f, set_, "connection"),
-            "aprsis://host:14580, kiss+tcp://localhost:8001 (Dire Wolf) or kiss+serial:///dev/ttyUSB0?baud=9600",
-        ),
-        rx.grid(
-            labeled(
-                "APRS-IS passcode", text_field(f, set_, "passcode"), "-1 to only listen"
-            ),
-            labeled(
-                "APRS-IS filter",
-                text_field(
-                    f, set_, "aprsis_filter", placeholder="r/47.6/-122.3/50 b/N0CALL-*"
-                ),
-            ),
-            columns="2",
-            spacing="3",
-            width="100%",
-        ),
-        labeled(
             "Path",
             text_field(f, set_, "path"),
-            "Policies can set another path per packet type",
+            "Policies can change it per packet",
         ),
         rx.grid(
             labeled("Latitude", text_field(f, set_, "latitude", placeholder="47.6062")),
@@ -279,6 +265,11 @@ def station_fields(f: rx.Var, set_) -> rx.Component:
             width="100%",
         ),
         labeled("Beacon comment", text_field(f, set_, "comment", max_length=43)),
+        labeled(
+            "Tags",
+            text_field(f, set_, "tags", placeholder="user:you, net:tuesday"),
+            "Added to everything it sends, for policies to match",
+        ),
         check_field(
             f,
             set_,
@@ -287,6 +278,44 @@ def station_fields(f: rx.Var, set_) -> rx.Component:
         ),
         spacing="3",
         width="100%",
+    )
+
+
+def port_picker(ports, selected, toggle) -> rx.Component:
+    """Checkboxes for the ports a station runs on."""
+    return labeled(
+        "Ports",
+        rx.cond(
+            ports.length() == 0,
+            rx.text(
+                "No ports yet. ",
+                rx.link("Add a port", href="/ports"),
+                " (a TNC or an APRS-IS login) first.",
+                size="2",
+            ),
+            rx.flex(
+                rx.foreach(
+                    ports,
+                    lambda p: rx.text(
+                        rx.flex(
+                            rx.checkbox(
+                                checked=selected.contains(p.id),
+                                on_change=lambda on: toggle(p.id, on),
+                            ),
+                            p.name,
+                            rx.badge(p.state, color_scheme=p.color, variant="soft"),
+                            spacing="2",
+                            align="center",
+                        ),
+                        as_="label",
+                        size="2",
+                    ),
+                ),
+                spacing="4",
+                wrap="wrap",
+            ),
+        ),
+        "It sends on all of them and hears all of them. Change them any time; nothing reconnects.",
     )
 
 
@@ -301,9 +330,9 @@ def stations_page() -> rx.Component:
         rx.cond(
             StationsState.stations.length() == 0,
             rx.callout(
-                "No stations yet. Add one for each callsign and connection you want "
-                "to run; each has its own triggers and policies and can be switched "
-                "on and off on its own.",
+                "No stations yet. A station is a callsign with its own settings and "
+                "triggers, running on one or more ports. Switch each on and off on "
+                "its own.",
                 icon="info",
                 width="100%",
             ),
@@ -351,7 +380,21 @@ def packet_row(p: PacketRow) -> rx.Component:
             )
         ),
         rx.table.cell(p.packet_type),
-        rx.table.cell(rx.code(p.tnc2, size="1", word_break="break-all")),
+        rx.table.cell(rx.text(p.port, size="1", color_scheme="gray")),
+        rx.table.cell(
+            rx.vstack(
+                rx.code(p.tnc2, size="1", word_break="break-all"),
+                rx.cond(
+                    p.detail != "",
+                    rx.text(p.detail, size="1", color_scheme="amber"),
+                ),
+                rx.cond(
+                    p.tags != "",
+                    rx.text(p.tags, size="1", color_scheme="gray"),
+                ),
+                spacing="1",
+            )
+        ),
     )
 
 
@@ -576,6 +619,11 @@ def trigger_dialog() -> rx.Component:
                     S.action_description,
                 ),
                 rx.foreach(S.params, param_field),
+                labeled(
+                    "Tags",
+                    text_field(f, set_, "tags", placeholder="origin:net"),
+                    "Added to the packets it sends, for policies to match",
+                ),
                 check_field(f, set_, "enabled", "Enabled"),
                 rx.hstack(
                     rx.dialog.close(
@@ -632,126 +680,6 @@ def triggers_tab() -> rx.Component:
     )
 
 
-def policy_row(p: PolicyRow) -> rx.Component:
-    S = StationState
-    return rx.table.row(
-        rx.table.cell(
-            rx.switch(checked=p.enabled, on_change=lambda v: S.toggle_policy(p.id, v))
-        ),
-        rx.table.cell(rx.badge(p.packet_type)),
-        rx.table.cell(rx.cond(p.path, rx.code(p.path), "")),
-        rx.table.cell(p.limit),
-        rx.table.cell(p.note),
-        rx.table.cell(
-            rx.hstack(
-                rx.icon_button("pencil", variant="soft", on_click=S.edit_policy(p.id)),
-                rx.icon_button(
-                    "trash-2",
-                    variant="soft",
-                    color_scheme="red",
-                    on_click=S.delete_policy(p.id),
-                ),
-                spacing="2",
-            )
-        ),
-    )
-
-
-def policy_dialog() -> rx.Component:
-    S = StationState
-    f, set_ = S.policy, S.set_policy_field
-    return rx.dialog.root(
-        rx.dialog.content(
-            rx.dialog.title(rx.cond(S.policy_id, "Edit policy", "New policy")),
-            rx.vstack(
-                labeled(
-                    "Packet type",
-                    rx.select(
-                        PACKET_TYPES,
-                        value=f["packet_type"],
-                        on_change=lambda v: set_("packet_type", v),
-                    ),
-                    "'any' covers every type except acks",
-                ),
-                labeled(
-                    "Path",
-                    text_field(f, set_, "path", placeholder="WIDE1-2"),
-                    "Empty: the station's path",
-                ),
-                rx.grid(
-                    labeled(
-                        "At most one every (seconds)",
-                        text_field(f, set_, "min_interval_seconds"),
-                        "0: no limit",
-                    ),
-                    labeled(
-                        "Over the limit",
-                        rx.select(
-                            ["drop", "defer"],
-                            value=f["over_limit"],
-                            on_change=lambda v: set_("over_limit", v),
-                        ),
-                        "defer holds packets and sends them later",
-                    ),
-                    columns="2",
-                    spacing="3",
-                    width="100%",
-                ),
-                labeled("Note", text_field(f, set_, "note")),
-                check_field(f, set_, "enabled", "Enabled"),
-                rx.hstack(
-                    rx.dialog.close(
-                        rx.button("Cancel", variant="soft", color_scheme="gray")
-                    ),
-                    rx.button("Save", on_click=S.save_policy),
-                    justify="end",
-                    width="100%",
-                ),
-                spacing="3",
-                width="100%",
-            ),
-            max_width="32em",
-        ),
-        open=S.policy_open,
-        on_open_change=S.set_policy_open,
-    )
-
-
-def policies_tab() -> rx.Component:
-    S = StationState
-    return rx.vstack(
-        rx.hstack(
-            rx.text(
-                "Policies apply to everything the station sends, acks and retries "
-                "included: a path per packet type, and a limit on how often.",
-                size="2",
-                color_scheme="gray",
-            ),
-            rx.spacer(),
-            rx.button(rx.icon("plus"), "New policy", on_click=S.new_policy),
-            width="100%",
-            align="center",
-        ),
-        rx.table.root(
-            rx.table.header(
-                rx.table.row(
-                    rx.table.column_header_cell(""),
-                    rx.table.column_header_cell("Type"),
-                    rx.table.column_header_cell("Path"),
-                    rx.table.column_header_cell("Limit"),
-                    rx.table.column_header_cell("Note"),
-                    rx.table.column_header_cell(""),
-                )
-            ),
-            rx.table.body(rx.foreach(S.policies, policy_row)),
-            width="100%",
-        ),
-        policy_dialog(),
-        spacing="3",
-        width="100%",
-    )
-
-
 def heard_row(h: HeardRow) -> rx.Component:
     return rx.table.row(
         rx.table.cell(rx.code(h.callsign)),
@@ -759,6 +687,7 @@ def heard_row(h: HeardRow) -> rx.Component:
             rx.link(h.latitude + ", " + h.longitude, href=h.map_url, is_external=True)
         ),
         rx.table.cell(h.comment),
+        rx.table.cell(rx.text(h.port, size="1", color_scheme="gray")),
         rx.table.cell(ago(h.heard_at)),
     )
 
@@ -777,6 +706,7 @@ def heard_tab() -> rx.Component:
                     rx.table.column_header_cell("Callsign"),
                     rx.table.column_header_cell("Position"),
                     rx.table.column_header_cell("Comment"),
+                    rx.table.column_header_cell("Port"),
                     rx.table.column_header_cell("Heard"),
                 )
             ),
@@ -791,6 +721,7 @@ def settings_tab() -> rx.Component:
     S = StationState
     return rx.vstack(
         station_fields(S.settings, S.set_setting),
+        port_picker(S.ports, S.station_ports, S.set_port),
         rx.hstack(
             rx.alert_dialog.root(
                 rx.alert_dialog.trigger(
@@ -798,9 +729,7 @@ def settings_tab() -> rx.Component:
                 ),
                 rx.alert_dialog.content(
                     rx.alert_dialog.title("Delete " + S.station.name + "?"),
-                    rx.alert_dialog.description(
-                        "Its triggers, policies and logs are deleted too."
-                    ),
+                    rx.alert_dialog.description("Its triggers and logs are deleted too."),
                     rx.hstack(
                         rx.alert_dialog.cancel(
                             rx.button("Cancel", variant="soft", color_scheme="gray")
@@ -820,8 +749,8 @@ def settings_tab() -> rx.Component:
             width="100%",
         ),
         rx.text(
-            "Changing the callsign, connection, passcode or filter reconnects the "
-            "station; anything else applies while it runs.",
+            "Ports apply as soon as you tick them. Changing the callsign restarts "
+            "the station's triggers; nothing reconnects.",
             size="1",
             color_scheme="gray",
         ),
@@ -846,7 +775,8 @@ def station_page() -> rx.Component:
                     wrap="wrap",
                 ),
                 rx.text(
-                    s.connection,
+                    "on ",
+                    s.ports,
                     " · path ",
                     s.path,
                     rx.cond(s.since, rx.fragment(" · ", s.state, " ", ago(s.since)), ""),
@@ -854,8 +784,8 @@ def station_page() -> rx.Component:
                     color_scheme="gray",
                 ),
                 rx.cond(
-                    s.last_error != "",
-                    rx.text(s.last_error, size="2", color_scheme="red"),
+                    s.tags != "",
+                    rx.text("tags ", s.tags, size="1", color_scheme="gray"),
                 ),
                 spacing="1",
             ),
@@ -884,13 +814,11 @@ def station_page() -> rx.Component:
             rx.tabs.list(
                 rx.tabs.trigger("Activity", value="activity"),
                 rx.tabs.trigger("Triggers", value="triggers"),
-                rx.tabs.trigger("Policies", value="policies"),
                 rx.tabs.trigger("Heard", value="heard"),
                 rx.tabs.trigger("Settings", value="settings"),
             ),
             rx.tabs.content(activity_tab(), value="activity", padding_top="1em"),
             rx.tabs.content(triggers_tab(), value="triggers", padding_top="1em"),
-            rx.tabs.content(policies_tab(), value="policies", padding_top="1em"),
             rx.tabs.content(heard_tab(), value="heard", padding_top="1em"),
             rx.tabs.content(settings_tab(), value="settings", padding_top="1em"),
             value=S.tab,
@@ -898,6 +826,409 @@ def station_page() -> rx.Component:
             width="100%",
         ),
         rx.moment(interval=POLL_MS, on_change=S.tick, display="none"),
+    )
+
+
+# -- ports --------------------------------------------------------------------
+
+
+def port_card(p: PortRow) -> rx.Component:
+    P = PortsState
+    return rx.card(
+        rx.vstack(
+            rx.hstack(
+                rx.heading(p.name, size="4"),
+                rx.spacer(),
+                rx.cond(
+                    p.can_edit,
+                    rx.switch(checked=p.enabled, on_change=lambda v: P.toggle(p.id, v)),
+                ),
+                width="100%",
+                align="center",
+            ),
+            rx.code(p.url, size="1", word_break="break-all"),
+            rx.hstack(
+                rx.badge(p.state, color_scheme=p.color, variant="soft"),
+                rx.cond(~p.transmit, rx.badge("receive only", color_scheme="gray")),
+                rx.cond(p.shared, rx.badge("shared", color_scheme="iris")),
+                rx.cond(p.login != "", rx.badge(p.login, variant="outline")),
+                rx.badge("by " + p.owner, variant="outline", color_scheme="gray"),
+                spacing="2",
+                wrap="wrap",
+            ),
+            rx.cond(
+                p.last_error != "",
+                rx.text(p.last_error, size="1", color_scheme="red"),
+            ),
+            rx.cond(
+                p.tags != "", rx.text("tags " + p.tags, size="1", color_scheme="gray")
+            ),
+            rx.hstack(
+                rx.text("RX " + p.rx.to(str), size="2"),
+                rx.text("TX " + p.tx.to(str), size="2"),
+                rx.spacer(),
+                rx.cond(
+                    p.can_edit,
+                    rx.hstack(
+                        rx.icon_button(
+                            "pencil", variant="soft", on_click=P.edit_port(p.id)
+                        ),
+                        rx.icon_button(
+                            "trash-2",
+                            variant="soft",
+                            color_scheme="red",
+                            on_click=P.delete(p.id),
+                        ),
+                        spacing="2",
+                    ),
+                ),
+                width="100%",
+                align="center",
+            ),
+            spacing="2",
+            width="100%",
+        ),
+        width="100%",
+    )
+
+
+def port_dialog() -> rx.Component:
+    P = PortsState
+    f, set_ = P.port, P.set_field
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.dialog.title(rx.cond(P.port_id, "Edit port", "New port")),
+            rx.vstack(
+                labeled("Name", text_field(f, set_, "name", placeholder="Dire Wolf")),
+                labeled(
+                    "Connection",
+                    text_field(f, set_, "url"),
+                    "kiss+tcp://host:8001, kiss+serial:///dev/ttyUSB0?baud=9600, "
+                    "or aprsis://rotate.aprs2.net:14580",
+                ),
+                rx.grid(
+                    labeled(
+                        "APRS-IS login",
+                        text_field(f, set_, "login", placeholder="N0CALL"),
+                        "APRS-IS only",
+                    ),
+                    labeled(
+                        "Passcode",
+                        text_field(f, set_, "passcode", type="password"),
+                        "-1 for receive only",
+                    ),
+                    columns="2",
+                    spacing="3",
+                    width="100%",
+                ),
+                labeled(
+                    "APRS-IS filter",
+                    text_field(f, set_, "aprsis_filter", placeholder="r/47.6/-122.3/50"),
+                ),
+                labeled(
+                    "Tags",
+                    text_field(f, set_, "tags", placeholder="user:you, rf"),
+                    "Added to everything sent here, besides port:<name> and port:<url>",
+                ),
+                check_field(f, set_, "transmit", "Transmit (off: receive only)"),
+                rx.cond(
+                    AuthState.is_admin,
+                    check_field(
+                        f, set_, "shared", "Shared: every user's stations can use it"
+                    ),
+                ),
+                rx.text(
+                    "Changing the connection, login, passcode or filter reconnects; "
+                    "the stations on it stay attached.",
+                    size="1",
+                    color_scheme="gray",
+                ),
+                rx.hstack(
+                    rx.dialog.close(
+                        rx.button("Cancel", variant="soft", color_scheme="gray")
+                    ),
+                    rx.button("Save", on_click=P.save),
+                    justify="end",
+                    width="100%",
+                ),
+                spacing="3",
+                width="100%",
+            ),
+            max_width="36em",
+        ),
+        open=P.port_open,
+        on_open_change=P.set_port_open,
+    )
+
+
+def ports_page() -> rx.Component:
+    return page(
+        rx.hstack(
+            rx.heading("Ports", size="5"),
+            rx.spacer(),
+            rx.button(rx.icon("plus"), "New port", on_click=PortsState.new_port),
+            width="100%",
+        ),
+        rx.text(
+            "A port is one connection: a KISS TNC (Dire Wolf, a serial TNC) or an "
+            "APRS-IS login. It stays connected while it's on, and any number of "
+            "stations can run on it. Moving stations between ports never reconnects.",
+            size="2",
+            color_scheme="gray",
+        ),
+        rx.grid(
+            rx.foreach(PortsState.ports, port_card),
+            columns=rx.breakpoints(initial="1", sm="2", lg="3"),
+            spacing="4",
+            width="100%",
+        ),
+        port_dialog(),
+        rx.moment(interval=POLL_MS, on_change=PortsState.load, display="none"),
+    )
+
+
+# -- policies -----------------------------------------------------------------
+
+
+def policy_row(p: PolicyRow) -> rx.Component:
+    Q = PoliciesState
+    return rx.table.row(
+        rx.table.cell(
+            rx.switch(
+                checked=p.enabled,
+                disabled=~p.can_edit,
+                on_change=lambda v: Q.toggle(p.id, v),
+            )
+        ),
+        rx.table.cell(
+            rx.vstack(
+                rx.hstack(
+                    rx.text(p.name, weight="medium"),
+                    rx.cond(
+                        p.is_global,
+                        rx.badge("global", color_scheme="iris"),
+                        rx.badge(p.owner, variant="outline"),
+                    ),
+                    spacing="2",
+                    align="center",
+                ),
+                rx.cond(p.note != "", rx.text(p.note, size="1", color_scheme="gray")),
+                spacing="1",
+            )
+        ),
+        rx.table.cell(rx.text(p.summary, size="2")),
+        rx.table.cell(
+            rx.cond(
+                p.can_edit,
+                rx.hstack(
+                    rx.icon_button(
+                        "arrow-up", variant="ghost", on_click=Q.move(p.id, -1)
+                    ),
+                    rx.icon_button(
+                        "arrow-down", variant="ghost", on_click=Q.move(p.id, 1)
+                    ),
+                    rx.icon_button(
+                        "pencil", variant="soft", on_click=Q.edit_policy(p.id)
+                    ),
+                    rx.icon_button(
+                        "trash-2",
+                        variant="soft",
+                        color_scheme="red",
+                        on_click=Q.delete(p.id),
+                    ),
+                    spacing="2",
+                ),
+            )
+        ),
+    )
+
+
+def policy_dialog() -> rx.Component:
+    Q = PoliciesState
+    f, set_ = Q.policy, Q.set_field
+    return rx.dialog.root(
+        rx.dialog.content(
+            rx.dialog.title(
+                rx.cond(Q.policy_id, "Edit policy", "New policy"),
+                rx.cond(f["is_global"] == "true", " (global)", ""),
+            ),
+            rx.vstack(
+                labeled("Name", text_field(f, set_, "name", placeholder="Quiet nights")),
+                rx.heading("When", size="3"),
+                labeled(
+                    "Tags",
+                    text_field(
+                        f, set_, "match_tags", placeholder="type:status, station:Mobile"
+                    ),
+                    "All must match. Globs work (port:*serial*); !tag means it must "
+                    "not be there. Empty matches every packet.",
+                ),
+                labeled(
+                    "Regex",
+                    text_field(f, set_, "match_regex", placeholder="WX|weather"),
+                    "Searched in the packet as TNC2 text (SRC>DEST,PATH:info)",
+                ),
+                rx.grid(
+                    labeled(
+                        "Days",
+                        text_field(f, set_, "days", placeholder="mon,tue,sat"),
+                    ),
+                    labeled(
+                        "From", text_field(f, set_, "start_time", placeholder="22:00")
+                    ),
+                    labeled(
+                        "Until", text_field(f, set_, "end_time", placeholder="06:00")
+                    ),
+                    columns="3",
+                    spacing="3",
+                    width="100%",
+                ),
+                rx.heading("Then", size="3"),
+                rx.grid(
+                    labeled(
+                        "Add tags",
+                        text_field(f, set_, "add_tags", placeholder="quiet"),
+                        "Later policies can match these",
+                    ),
+                    labeled("Remove tags", text_field(f, set_, "remove_tags")),
+                    columns="2",
+                    spacing="3",
+                    width="100%",
+                ),
+                check_field(f, set_, "change_path", "Change the path"),
+                rx.cond(
+                    f["change_path"] == "true",
+                    labeled(
+                        "Path",
+                        text_field(f, set_, "set_path", placeholder="WIDE1-1,WIDE2-1"),
+                        "Empty: no path (direct only)",
+                    ),
+                ),
+                check_field(f, set_, "block", "Block: never send it"),
+                rx.grid(
+                    labeled(
+                        "At most one every (seconds)",
+                        text_field(f, set_, "min_interval_seconds"),
+                        "0: no limit",
+                    ),
+                    labeled(
+                        "Counted per",
+                        text_field(f, set_, "throttle_by", placeholder="station"),
+                        "A tag name such as station or port; empty: one shared limit",
+                    ),
+                    labeled(
+                        "Over the limit",
+                        rx.select(
+                            ["drop", "defer"],
+                            value=f["over_limit"],
+                            on_change=lambda v: set_("over_limit", v),
+                        ),
+                        "defer sends it once the limit allows",
+                    ),
+                    columns="3",
+                    spacing="3",
+                    width="100%",
+                ),
+                labeled("Note", text_field(f, set_, "note")),
+                check_field(f, set_, "enabled", "Enabled"),
+                rx.hstack(
+                    rx.dialog.close(
+                        rx.button("Cancel", variant="soft", color_scheme="gray")
+                    ),
+                    rx.button("Save", on_click=Q.save),
+                    justify="end",
+                    width="100%",
+                ),
+                spacing="3",
+                width="100%",
+            ),
+            max_width="44em",
+        ),
+        open=Q.policy_open,
+        on_open_change=Q.set_policy_open,
+    )
+
+
+def policy_test() -> rx.Component:
+    Q = PoliciesState
+    return rx.card(
+        rx.vstack(
+            rx.heading("Try a packet", size="4"),
+            rx.text(
+                "Runs your policies and the global ones against a packet without "
+                "sending it. user:" + AuthState.username + " is added for you.",
+                size="2",
+                color_scheme="gray",
+            ),
+            rx.hstack(
+                rx.input(
+                    value=Q.test_tnc2,
+                    on_change=Q.set_test_tnc2,
+                    placeholder="N0CALL>APRS:>status",
+                    flex_grow="2",
+                ),
+                rx.input(
+                    value=Q.test_tags,
+                    on_change=Q.set_test_tags,
+                    placeholder="type:status station:Mobile",
+                    flex_grow="1",
+                ),
+                rx.button(rx.icon("flask-conical"), "Test", on_click=Q.run_test),
+                width="100%",
+                wrap="wrap",
+            ),
+            rx.cond(
+                Q.test_result != "",
+                rx.code_block(Q.test_result, language="log", width="100%"),
+            ),
+            spacing="3",
+            width="100%",
+        ),
+        width="100%",
+    )
+
+
+def policies_page() -> rx.Component:
+    Q = PoliciesState
+    return page(
+        rx.hstack(
+            rx.heading("Policies", size="5"),
+            rx.spacer(),
+            rx.cond(
+                AuthState.is_admin,
+                rx.button(
+                    rx.icon("globe"),
+                    "New global policy",
+                    variant="soft",
+                    on_click=Q.new_policy(True),
+                ),
+            ),
+            rx.button(rx.icon("plus"), "New policy", on_click=Q.new_policy(False)),
+            width="100%",
+        ),
+        rx.text(
+            "Every packet a station sends carries tags: type:, src:, dest:, "
+            "station:, port:, user:, origin: and trigger:, plus the tags set on its "
+            "station, port and trigger. Right before it goes out, your policies run "
+            "in order, then the global ones. Each runs at most once per packet; when "
+            "one changes the packet, the ones that haven't run get another look.",
+            size="2",
+            color_scheme="gray",
+        ),
+        rx.table.root(
+            rx.table.header(
+                rx.table.row(
+                    rx.table.column_header_cell(""),
+                    rx.table.column_header_cell("Policy"),
+                    rx.table.column_header_cell("Does"),
+                    rx.table.column_header_cell(""),
+                )
+            ),
+            rx.table.body(rx.foreach(Q.policies, policy_row)),
+            width="100%",
+        ),
+        policy_test(),
+        policy_dialog(),
     )
 
 
@@ -1061,6 +1392,18 @@ app.add_page(
     route="/station/[sid]",
     title="Station · APRS Stations",
     on_load=[AuthState.require_login, StationState.load],
+)
+app.add_page(
+    ports_page,
+    route="/ports",
+    title="Ports · APRS Stations",
+    on_load=[AuthState.require_login, PortsState.load],
+)
+app.add_page(
+    policies_page,
+    route="/policies",
+    title="Policies · APRS Stations",
+    on_load=[AuthState.require_login, PoliciesState.load],
 )
 app.add_page(
     account_page,
