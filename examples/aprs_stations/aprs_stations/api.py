@@ -56,8 +56,17 @@ from .models import (
     TriggerRun,
     User,
 )
-from .policies import OutPacket, PolicyEngine, check_policy, describe, normalize_tags
+from .policies import (
+    OutPacket,
+    PolicyEngine,
+    check_policy,
+    check_schedule,
+    describe,
+    normalize_tags,
+)
 from .runtime import Supervisor
+from .templates import FIELDS, WHEN, TemplateError
+from .templates import fields as template_fields
 
 SECRET_MASK = "********"
 """Secrets read back as this; sending it back keeps the stored value."""
@@ -264,9 +273,11 @@ class TriggerFields(BaseModel):
     tags: list[str] | None = None
     interval_seconds: int | None = None
     fire_on_start: bool = False
-    event_type: PacketType = PacketType.MESSAGE
-    match_from: str = ""
+    match_tags: list[str] = Field(default_factory=list)
     match_text: str = ""
+    days: str = ""
+    start_time: str = ""
+    end_time: str = ""
     within_km: float | None = Field(default=None, gt=0)
     cooldown_seconds: int = Field(default=0, ge=0)
 
@@ -280,6 +291,43 @@ class TriggerFields(BaseModel):
         return v
 
     _norm_tags = field_validator("tags", mode="before")(lambda cls, v: _tags(v))
+    _norm_match = field_validator("match_tags", mode="before")(
+        lambda cls, v: _tags(v) or []
+    )
+
+
+class TemplateFieldOut(BaseModel):
+    name: str
+    when: str
+    available: str
+    description: str
+    example: str
+
+
+class PreviewParam(BaseModel):
+    value: str
+    error: str
+
+
+class PreviewPacket(BaseModel):
+    tnc2: str
+    at: datetime.datetime
+    port: str
+    tags: list[str]
+
+
+class PreviewOut(BaseModel):
+    packet: PreviewPacket | None
+    """The most recent packet heard on the station's ports that matches."""
+    scanned: int
+    values: dict[str, str]
+    """The template fields, filled from that packet."""
+    params: dict[str, PreviewParam]
+    """Each parameter filled in (secret ones are left out)."""
+    tags: list[str]
+    tags_error: str
+    output: str
+    """For a relay: the packet it would send, or why it wouldn't."""
 
 
 class TriggerIn(TriggerFields):
@@ -299,9 +347,11 @@ class TriggerOut(Out):
     tags: list[str]
     interval_seconds: int | None
     fire_on_start: bool
-    event_type: PacketType
-    match_from: str
+    match_tags: list[str]
     match_text: str
+    days: str
+    start_time: str
+    end_time: str
     within_km: float | None
     cooldown_seconds: int
     last_fired: datetime.datetime | None
@@ -598,8 +648,15 @@ def _check_trigger(trigger: Trigger, old_params: dict[str, t.Any] | None = None)
         }
     try:
         trigger.params = spec.check(trigger.params)
+        check_schedule(trigger)
     except ValueError as exc:
         raise _bad(str(exc)) from exc
+    secret = spec.secret_params()
+    for name, value in trigger.params.items():
+        if name not in secret:
+            _check_template(value, f"{name}")
+    for tag in trigger.tags:
+        _check_template(tag, "tag")
     if trigger.kind == TriggerKind.SCHEDULE:
         if (
             not trigger.interval_seconds
@@ -612,6 +669,13 @@ def _check_trigger(trigger: Trigger, old_params: dict[str, t.Any] | None = None)
             raise _bad(
                 f"{spec.label} needs a received packet: use it on an event trigger"
             )
+
+
+def _check_template(text: str, what: str) -> None:
+    try:
+        template_fields(str(text))
+    except TemplateError as exc:
+        raise _bad(f"{what}: {exc}") from exc
 
 
 def _check_policy(policy: Policy) -> None:
@@ -824,6 +888,23 @@ def _auth_routes() -> APIRouter:
     async def actions() -> list[dict[str, t.Any]]:
         """What triggers can do, and the parameters each action takes."""
         return [a.to_json() for a in ACTIONS.values()]
+
+    @r.get("/templates", tags=["triggers"])
+    async def templates() -> list[TemplateFieldOut]:
+        """
+        Every field action parameters and trigger tags can use, as
+        ``{name}`` (or ``{name:.4f}`` with a format), and when it's there.
+        """
+        return [
+            TemplateFieldOut(
+                name=f.name,
+                when=f.when,
+                available=WHEN[f.when],
+                description=f.description,
+                example=f.example,
+            )
+            for f in FIELDS
+        ]
 
     return r
 
@@ -1106,6 +1187,24 @@ def _trigger_routes() -> APIRouter:
         await db.add(trigger)
         await sup.sync_station(station_id)
         return _mask(trigger)
+
+    @r.post("/stations/{station_id}/triggers/preview")
+    async def preview_trigger(
+        db: Db, sup: Sup, user: Me, station_id: int, body: TriggerFields
+    ) -> PreviewOut:
+        """
+        Try a trigger without saving or firing it: the most recent packet heard
+        on the station's ports that it matches (ignoring its days and hours),
+        and what its action and tags would be for that packet.
+        """
+        await _owned_station(db, user, station_id)
+        data = body.model_dump()
+        data["tags"] = data["tags"] or []
+        trigger = Trigger(station_id=station_id, **data)
+        try:
+            return PreviewOut.model_validate(await sup.preview(station_id, trigger))
+        except ActionError as exc:
+            raise _bad(str(exc)) from exc
 
     @r.get("/triggers/{trigger_id}")
     async def get_trigger(db: Db, user: Me, trigger_id: int) -> TriggerOut:

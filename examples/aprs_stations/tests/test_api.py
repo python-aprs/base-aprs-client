@@ -1,5 +1,7 @@
 """The REST API's CRUD, auth and validation (no station connects here)."""
 
+from pathlib import Path
+
 import httpx
 
 
@@ -186,6 +188,10 @@ async def test_trigger_validation(api):
         base | {"interval_seconds": 5, "params": {"text": "x"}},
         base | {"action": "reply", "params": {"text": "x"}},  # needs an event
         base | {"kind": "event", "match_text": "(", "params": {"text": "x"}},
+        base | {"days": "someday", "params": {"text": "x"}},
+        base | {"start_time": "25:00", "params": {"text": "x"}},
+        base | {"params": {"text": "{call.__class__}"}},  # templates are plain fields
+        base | {"params": {"text": "x"}, "tags": ["port:{port"]},
     ]
     for body in cases:
         assert (await api.post(url, json=body)).status_code == 422, body
@@ -282,3 +288,12 @@ async def test_manual_send_needs_a_running_station(api):
     r = await api.post(f"/api/stations/{sid}/send", json={"kind": "status", "text": "hi"})
     assert r.status_code == 409
     assert (await api.get(f"/api/stations/{sid}")).json()["status"]["state"] == "off"
+
+
+async def test_templates_reference_matches_the_readme(api):
+    fields = (await api.get("/api/templates")).json()
+    names = {f["name"] for f in fields}
+    assert {"call", "from", "port", "pos_lat", "<group>"} <= names
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    for name in names:
+        assert f"`{{{name}}}`" in readme, f"README's template reference lacks {{{name}}}"

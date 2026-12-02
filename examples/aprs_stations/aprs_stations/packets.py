@@ -3,6 +3,7 @@
 import math
 import typing as t
 
+import attrs
 from aprs import (
     APRSFrame,
     InformationField,
@@ -12,6 +13,7 @@ from aprs import (
     PositionReport,
     StatusReport,
 )
+from ax253 import Address
 
 from .models import PacketType
 
@@ -46,6 +48,8 @@ def packet_values(frame: APRSFrame) -> dict[str, t.Any]:
         "from": str(frame.source),
         "type": kind.value,
         "raw": str(frame),
+        "tocall": str(frame.destination),
+        "heard_path": ",".join(str(a) for a in frame.path),
         "to": "",
         "text": "",
         "comment": "",
@@ -103,3 +107,120 @@ def destination(frame: APRSFrame) -> str:
     if isinstance(info, Message):
         return _text(info.addressee)
     return str(frame.destination)
+
+
+# -- relaying: digipeating and gating ------------------------------------------
+
+
+class RelayError(ValueError):
+    """The packet can't be relayed that way; the message says why."""
+
+
+NO_GATE = ("TCPIP", "TCPXX", "NOGATE", "RFONLY")
+"""Path entries that mean a packet must not be gated to APRS-IS."""
+
+
+def _path(text: str) -> list[Address]:
+    return [Address.from_any(p) for p in text.replace(" ", "").split(",") if p]
+
+
+def digipeat(frame: APRSFrame, mycall: str, aliases: str = "WIDE") -> APRSFrame:
+    """
+    The frame as a digipeater at ``mycall`` would repeat it.
+
+    The next unused hop must be ``mycall`` itself, or a new-paradigm alias:
+    one of ``aliases`` followed by n, with hops left (``WIDE2-1``). Each
+    repeat inserts ``mycall`` as used, and counts the alias down; an alias
+    with no hops left is marked used. Used hops keep their has-been-repeated
+    bit, as AX.25 has it (TNC2 text shows a ``*`` on the last).
+
+    >>> f = APRSFrame.from_str("KF7HVM-9>APRS,WIDE1-1,WIDE2-1:>hi")
+    >>> str(digipeat(f, "N0CALL-10"))
+    'KF7HVM-9>APRS,N0CALL-10,WIDE1*,WIDE2-1:>hi'
+    >>> str(digipeat(APRSFrame.from_str("KF7HVM-9>APRS,DIGI*,WIDE2-2:>hi"), "N0CALL"))
+    'KF7HVM-9>APRS,DIGI,N0CALL*,WIDE2-1:>hi'
+    >>> str(digipeat(APRSFrame.from_str("KF7HVM-9>APRS,N0CALL:>hi"), "N0CALL"))
+    'KF7HVM-9>APRS,N0CALL*:>hi'
+    >>> digipeat(APRSFrame.from_str("KF7HVM-9>APRS,N0CALL*,WIDE2-1:>hi"), "N0CALL")
+    Traceback (most recent call last):
+    ...
+    aprs_stations.packets.RelayError: N0CALL already repeated it
+    """
+    me = Address.from_any(mycall)
+    path = [attrs.evolve(a) for a in frame.path]
+    if any(_same_address(a, me) and a.digi for a in path):
+        raise RelayError(f"{mycall} already repeated it")
+    hop = next((i for i, a in enumerate(path) if not a.digi), None)
+    if hop is None:
+        raise RelayError("its path is used up")
+    nxt = path[hop]
+    prefixes = [p.strip().upper() for p in aliases.split(",") if p.strip()]
+    call = nxt.callsign.decode("latin1").upper()
+    if _same_address(nxt, me):
+        path[hop] = attrs.evolve(nxt, digi=True)
+    elif (
+        any(call.startswith(p) and call[len(p) :].isdigit() for p in prefixes)
+        and nxt.ssid > 0
+    ):
+        left = nxt.ssid - 1
+        path[hop] = attrs.evolve(nxt, ssid=left, digi=left == 0)
+        path.insert(hop, attrs.evolve(me, digi=True))
+        if len(path) > 8:
+            raise RelayError("its path would be longer than 8 hops")
+    else:
+        raise RelayError(f"the next hop is {nxt}, not {mycall} or {aliases}")
+    return attrs.evolve(frame, path=path)
+
+
+def _same_address(a: Address, b: Address) -> bool:
+    return a.callsign.upper() == b.callsign.upper() and a.ssid == b.ssid
+
+
+def gate_to_aprsis(frame: APRSFrame, mycall: str) -> APRSFrame:
+    """
+    A packet heard on RF, as an igate passes it to APRS-IS: with ``qAR`` and
+    the igate's callsign added to the path.
+
+    >>> str(gate_to_aprsis(APRSFrame.from_str("KF7HVM-9>APRS,WIDE1*,WIDE2-1:>hi"), "N0CALL-10"))
+    'KF7HVM-9>APRS,WIDE1*,WIDE2-1,qAR,N0CALL-10:>hi'
+    >>> gate_to_aprsis(APRSFrame.from_str("KF7HVM-9>APRS,TCPIP*:>hi"), "N0CALL")
+    Traceback (most recent call last):
+    ...
+    aprs_stations.packets.RelayError: TCPIP in its path: it's not for gating to APRS-IS
+    """
+    for a in frame.path:
+        call = a.callsign.decode("latin1").upper()
+        if call in NO_GATE or call.startswith("Q"):
+            raise RelayError(f"{call} in its path: it's not for gating to APRS-IS")
+    text = str(frame)
+    head, _, info = text.partition(":")
+    try:
+        return APRSFrame.from_str(f"{head},qAR,{mycall}:{info}")
+    except Exception as exc:
+        raise RelayError(f"could not add qAR,{mycall} to its path: {exc}") from exc
+
+
+def gate_to_rf(
+    frame: APRSFrame, mycall: str, path: str, tocall: str = "APZ069"
+) -> APRSFrame:
+    """
+    A packet from APRS-IS, as an igate transmits it on RF: wrapped as
+    third-party traffic from the igate.
+
+    >>> str(gate_to_rf(APRSFrame.from_str("KF7HVM-9>APRS,TCPIP*,qAC,T2TEST::N0CALL-9 :hi{1"),
+    ...                "N0CALL-10", "WIDE1-1"))
+    'N0CALL-10>APZ069,WIDE1-1:}KF7HVM-9>APRS,TCPIP,N0CALL-10*::N0CALL-9 :hi{1'
+    """
+    inner = f"{frame.source}>{frame.destination},TCPIP,{mycall}*:".encode()
+    info = bytes(frame.info)
+    if info.startswith(b"}"):
+        raise RelayError("it's already third-party traffic")
+    try:
+        return APRSFrame(
+            destination=Address.from_any(tocall),
+            source=Address.from_any(mycall),
+            path=_path(path),
+            info=b"}" + inner + info,
+        )
+    except Exception as exc:
+        raise RelayError(f"could not wrap it for RF: {exc}") from exc

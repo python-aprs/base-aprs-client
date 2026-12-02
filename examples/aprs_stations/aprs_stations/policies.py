@@ -46,7 +46,7 @@ from aprs import APRSFrame
 
 from base_aprs_client.common import path_split
 
-from .models import OverLimit, Policy
+from .models import OverLimit, Policy, Trigger
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -83,9 +83,10 @@ def tag_matches(pattern: str, tags: Iterable[str]) -> bool:
     return found != negate
 
 
-def in_schedule(policy: Policy, now: datetime.datetime) -> bool:
+def in_schedule(policy: Policy | Trigger, now: datetime.datetime) -> bool:
     """
-    Whether ``now`` (local time) is in the policy's days and time window.
+    Whether ``now`` (local time) is in a policy's (or trigger's) days and
+    time window.
 
     >>> p = Policy(owner_id=None, name="quiet", days="sat,sun", start_time="22:00",
     ...            end_time="06:00")
@@ -125,10 +126,15 @@ def check_policy(policy: Policy) -> None:
         re.compile(policy.match_regex)
     except re.error as exc:
         raise ValueError(f"not a regular expression: {exc}") from exc
-    for day in policy.days.split(","):
+    check_schedule(policy)
+
+
+def check_schedule(rule: Policy | Trigger) -> None:
+    """Raise ValueError if the days or times don't parse."""
+    for day in rule.days.split(","):
         if day.strip() and day.strip().lower()[:3] not in DAYS:
             raise ValueError(f"{day.strip()!r} is not a day (mon, tue, ...)")
-    for value in (policy.start_time, policy.end_time):
+    for value in (rule.start_time, rule.end_time):
         if value.strip() and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", value.strip()):
             raise ValueError(f"{value!r} is not a time (HH:MM)")
 

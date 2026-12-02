@@ -2,22 +2,19 @@
 What a trigger does when it fires.
 
 Each action is an ``Action``: a name, the parameters a user fills in, and an
-async function that runs it. Text parameters are templates (see
-``templates``), filled from the firing's values: the station (``{call}``,
-``{name}``), the time (``{time}``, ``{date}``), and for an event, the packet
-(``{from}``, ``{text}``, ``{type}``, ``{lat}``, ``{lon}``, plus any named
-groups of the trigger's regex). Actions that look up a position add
-``{pos_call}``, ``{pos_lat}``, ``{pos_lon}``, ``{pos_age}``, ``{pos_time}``,
-``{pos_comment}`` and ``{pos_map}`` (an OpenStreetMap link).
+async function that runs it. Every parameter but a secret one is a template
+(see ``templates.FIELDS`` for the fields), rendered when the action reads it:
+``params["text"]`` is the filled-in text. Read a parameter after a position
+lookup and the ``pos_*`` fields are there too.
 
-To add an action, write ``async def run(ctx, params) -> str`` (the result is
-shown in the station's activity log) and register an ``Action`` in
+To add an action, write ``async def run(firing, params) -> str`` (the result
+is shown in the station's activity log) and register an ``Action`` in
 ``ACTIONS``.
 """
 
 import datetime
 import typing as t
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 
 import attrs
 import httpx
@@ -44,7 +41,26 @@ class Param:
         return attrs.asdict(self)
 
 
-Runner = Callable[["Firing", dict[str, str]], Awaitable[str]]
+class Params(Mapping[str, str]):
+    """An action's parameters, each rendered as a template when it's read."""
+
+    def __init__(
+        self, raw: dict[str, str], render: Callable[[str], str], secret: set[str]
+    ) -> None:
+        self.raw, self._render, self.secret = raw, render, secret
+
+    def __getitem__(self, name: str) -> str:
+        value = self.raw[name]
+        return value if name in self.secret else self._render(value)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.raw)
+
+    def __len__(self) -> int:
+        return len(self.raw)
+
+
+Runner = Callable[["Firing", Params], Awaitable[str]]
 
 
 @attrs.frozen
@@ -56,6 +72,8 @@ class Action:
     run: Runner = attrs.field(repr=False)
     event_only: bool = False
     """Needs a received packet (such as replying to its sender)."""
+    lookup: str = ""
+    """The parameter naming a callsign whose last position the action looks up."""
 
     def to_json(self) -> dict[str, t.Any]:
         return {
@@ -63,6 +81,7 @@ class Action:
             "label": self.label,
             "description": self.description,
             "event_only": self.event_only,
+            "lookup": self.lookup,
             "params": [p.to_json() for p in self.params],
         }
 
@@ -81,59 +100,63 @@ class Action:
 # -- the actions --------------------------------------------------------------
 
 
-async def _send_status(f: "Firing", p: dict[str, str]) -> str:
-    return f.send_status(f.render(p["text"]))
+async def _send_status(f: "Firing", p: Params) -> str:
+    return f.send_status(p["text"])
 
 
-async def _beacon(f: "Firing", p: dict[str, str]) -> str:
-    return f.send_position(f.render(p["comment"]))
+async def _beacon(f: "Firing", p: Params) -> str:
+    return f.send_position(p["comment"])
 
 
-async def _send_message(f: "Firing", p: dict[str, str]) -> str:
-    return await f.send_message(
-        f.render(p["to"]), f.render(p["text"]), ack=_yes(p["ack"])
-    )
+async def _send_message(f: "Firing", p: Params) -> str:
+    return await f.send_message(p["to"], p["text"], ack=_yes(p["ack"]))
 
 
-async def _reply(f: "Firing", p: dict[str, str]) -> str:
+async def _reply(f: "Firing", p: Params) -> str:
     if f.packet is None:
         raise ActionError("nothing to reply to: this firing has no received packet")
-    return await f.send_message(str(f.packet.source), f.render(p["text"]), ack=False)
+    return await f.send_message(str(f.packet.source), p["text"], ack=False)
 
 
-async def _send_bulletin(f: "Firing", p: dict[str, str]) -> str:
-    return f.send_bulletin(f.render(p["text"]), p["id"])
+async def _send_bulletin(f: "Firing", p: Params) -> str:
+    return f.send_bulletin(p["text"], p["id"])
 
 
-async def _reply_position(f: "Firing", p: dict[str, str]) -> str:
+async def _reply_position(f: "Firing", p: Params) -> str:
     if f.packet is None:
         raise ActionError("nothing to reply to: this firing has no received packet")
-    callsign = f.render(p["callsign"]).strip().upper()
+    callsign = p["callsign"].strip().upper()
     if not callsign:
         raise ActionError("no callsign to look up")
     if await f.lookup_position(callsign):
-        text = f.render(p["text"])
+        text = p["text"]
     else:
-        text = f.render(p["unknown_text"])
+        text = p["unknown_text"]
     return await f.send_message(str(f.packet.source), text, ack=False)
+
+
+async def _relay(f: "Firing", p: Params) -> str:
+    if f.packet is None:
+        raise ActionError("nothing to relay: this firing has no received packet")
+    return f.relay(p["mode"].strip().lower(), aliases=p["aliases"], path=p["path"])
 
 
 TWILIO_API = "https://api.twilio.com/2010-04-01"
 
 
-async def _twilio_sms(f: "Firing", p: dict[str, str]) -> str:
+async def _twilio_sms(f: "Firing", p: Params) -> str:
     """Text the last known position of ``track`` with Twilio's Messages API."""
-    track = f.render(p["track"]).strip().upper() or f.station.callsign
+    track = p["track"].strip().upper() or f.station.callsign
     if not await f.lookup_position(track):
         raise ActionError(f"no position heard from {track} yet")
-    body = f.render(p["body"])
-    url = f"{TWILIO_API}/Accounts/{p['account_sid']}/Messages.json"
+    body, sid, to = p["body"], p["account_sid"], p["to_number"]
+    url = f"{TWILIO_API}/Accounts/{sid}/Messages.json"
     async with http_client() as client:
         try:
             response = await client.post(
                 url,
-                auth=(p["account_sid"], p["auth_token"]),
-                data={"From": p["from_number"], "To": p["to_number"], "Body": body},
+                auth=(sid, p["auth_token"]),
+                data={"From": p["from_number"], "To": to, "Body": body},
             )
         except httpx.HTTPError as exc:
             raise ActionError(f"could not reach Twilio: {exc}") from exc
@@ -143,20 +166,21 @@ async def _twilio_sms(f: "Firing", p: dict[str, str]) -> str:
         except ValueError:
             reason = response.text
         raise ActionError(f"Twilio said {response.status_code}: {reason}")
-    return f"texted {p['to_number']}: {body}"
+    return f"texted {to}: {body}"
 
 
-async def _webhook(f: "Firing", p: dict[str, str]) -> str:
+async def _webhook(f: "Firing", p: Params) -> str:
     """POST the firing's values as JSON, with the rendered text."""
-    payload = {k: str(v) for k, v in f.values.items()} | {"text": f.render(p["text"])}
+    url = p["url"]
+    payload = {k: str(v) for k, v in f.values.items()} | {"text": p["text"]}
     async with http_client() as client:
         try:
-            response = await client.post(f.render(p["url"]), json=payload)
+            response = await client.post(url, json=payload)
         except httpx.HTTPError as exc:
-            raise ActionError(f"could not reach {p['url']}: {exc}") from exc
+            raise ActionError(f"could not reach {url}: {exc}") from exc
     if response.status_code >= 400:
-        raise ActionError(f"{p['url']} said {response.status_code}")
-    return f"posted to {p['url']} ({response.status_code})"
+        raise ActionError(f"{url} said {response.status_code}")
+    return f"posted to {url} ({response.status_code})"
 
 
 def http_client() -> httpx.AsyncClient:
@@ -168,7 +192,7 @@ def _yes(value: str) -> bool:
     return value.strip().lower() in ("1", "y", "yes", "true", "on")
 
 
-_TEXT_HELP = "A template: {call}, {time}, {from}, {text}, ..."
+_TEXT_HELP = "Type { for fields: {call}, {time}, {from}, {text}, ..."
 
 ACTIONS: dict[str, Action] = {
     a.name: a
@@ -224,6 +248,7 @@ ACTIONS: dict[str, Action] = {
             ),
             _reply_position,
             event_only=True,
+            lookup="callsign",
         ),
         Action(
             "send_bulletin",
@@ -258,6 +283,37 @@ ACTIONS: dict[str, Action] = {
                 ),
             ),
             _twilio_sms,
+            lookup="track",
+        ),
+        Action(
+            "relay",
+            "Digipeat or gate it",
+            "Send the packet it heard on again: as a digipeater, or as an igate "
+            "between RF and APRS-IS. Add port: tags below to send it on another "
+            "port than the one it came in on.",
+            (
+                Param(
+                    "mode",
+                    "How",
+                    default="digipeat",
+                    help="digipeat, igate (RF to APRS-IS: adds qAR), "
+                    "third-party (APRS-IS to RF), or as-is",
+                ),
+                Param(
+                    "aliases",
+                    "Digipeat aliases",
+                    default="WIDE",
+                    help="digipeat repeats paths with these n-N aliases, and its own call",
+                ),
+                Param(
+                    "path",
+                    "Path on RF",
+                    default="{path}",
+                    help="third-party only: the path to transmit with",
+                ),
+            ),
+            _relay,
+            event_only=True,
         ),
         Action(
             "webhook",

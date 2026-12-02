@@ -11,6 +11,7 @@ import typing as t
 
 import reflex as rx
 
+from .templates import completions
 from .web import ApiError, request
 
 STATE_COLORS = {
@@ -23,18 +24,6 @@ STATE_COLORS = {
     "error": "red",
     "off": "gray",
 }
-PACKET_TYPES = [
-    "any",
-    "message",
-    "ack",
-    "bulletin",
-    "position",
-    "status",
-    "object",
-    "item",
-    "other",
-]
-EVENT_TYPES = [t for t in PACKET_TYPES if t != "ack"]
 SYMBOLS = {
     "/-": "House",
     "/>": "Car",
@@ -193,6 +182,20 @@ class ParamRow:
     help: str = ""
     required: bool = False
     secret: bool = False
+    preview: str = ""
+    """The value filled in from the sample packet."""
+    preview_error: str = ""
+
+
+@dataclasses.dataclass
+class FieldRow:
+    """A template field, for the reference and for completing ``{``."""
+
+    name: str = ""
+    description: str = ""
+    available: str = ""
+    example: str = ""
+    when: str = ""
 
 
 @dataclasses.dataclass
@@ -438,6 +441,20 @@ class StationState(AuthState):
     trigger_id: int = 0
     trigger: dict[str, str] = {}
     params: list[ParamRow] = []
+    template_fields: list[FieldRow] = []
+    complete_for: str = ""
+    """The field being completed: ``param:<name>`` or ``tags``."""
+    completions: list[FieldRow] = []
+    # the preview: the latest matching packet, and the action filled in from it
+    sample_tnc2: str = ""
+    sample_port: str = ""
+    sample_at: str = ""
+    sample_tags: str = ""
+    sample_note: str = ""
+    preview_tags: str = ""
+    preview_tags_error: str = ""
+    preview_output: str = ""
+    """What a relay would send, for the sample packet."""
 
     # sending by hand
     send_kind: str = "message"
@@ -471,6 +488,16 @@ class StationState(AuthState):
         except ValueError:
             return rx.redirect("/")
         self.actions = await self.api("GET", "/api/actions")
+        self.template_fields = [
+            FieldRow(
+                name=f["name"],
+                description=f["description"],
+                available=f["available"],
+                example=f["example"],
+                when=f["when"],
+            )
+            for f in await self.api("GET", "/api/templates")
+        ]
         self.ports = await _port_choices(self)
         s = await self.api("GET", f"/api/stations/{self.station_id}")
         self.settings = {
@@ -633,7 +660,7 @@ class StationState(AuthState):
             ParamRow(
                 name=p["name"],
                 label=p["label"],
-                value=_str(values.get(p["name"], p["default"])),
+                value=_str(values.get(p["name"]) or p["default"]),
                 help=p["help"],
                 required=p["required"],
                 secret=p["secret"],
@@ -642,7 +669,7 @@ class StationState(AuthState):
         ]
 
     @rx.event
-    def new_trigger(self, kind: str):
+    async def new_trigger(self, kind: str):
         self.trigger_id = 0
         self.trigger = {
             "name": "",
@@ -651,15 +678,19 @@ class StationState(AuthState):
             "enabled": "true",
             "interval_minutes": "60",
             "fire_on_start": "false",
-            "event_type": "message",
-            "match_from": "",
+            "match_tags": "type:message, to:me" if kind == "event" else "",
             "match_text": "",
+            "days": "",
+            "start_time": "",
+            "end_time": "",
             "within_km": "",
             "cooldown_seconds": "60",
             "tags": "",
         }
         self.params = self._params_for(self.trigger["action"], {})
+        self.complete_for = ""
         self.trigger_open = True
+        await self._preview()
 
     @rx.event
     @handles_api_errors
@@ -675,22 +706,26 @@ class StationState(AuthState):
                 round(tr["interval_seconds"] / 60, 2) if tr["interval_seconds"] else ""
             ).removesuffix(".0"),
             "fire_on_start": "true" if tr["fire_on_start"] else "false",
-            "event_type": tr["event_type"],
-            "match_from": tr["match_from"],
+            "match_tags": ", ".join(tr["match_tags"]),
             "match_text": tr["match_text"],
+            "days": tr["days"],
+            "start_time": tr["start_time"],
+            "end_time": tr["end_time"],
             "within_km": _str(tr["within_km"]),
             "cooldown_seconds": _str(tr["cooldown_seconds"]),
             "tags": ", ".join(tr["tags"]),
         }
         self.params = self._params_for(tr["action"], tr["params"])
+        self.complete_for = ""
         self.trigger_open = True
+        await self._preview()
 
     @rx.event
     def set_trigger_open(self, value: bool):
         self.trigger_open = value
 
     @rx.event
-    def set_trigger_field(self, key: str, value: str | bool):
+    async def set_trigger_field(self, key: str, value: str | bool):
         value = _form_value(value)
         self.trigger[key] = value
         if key == "kind" and value == "schedule":
@@ -703,17 +738,67 @@ class StationState(AuthState):
         if key in ("action", "kind"):
             old = {p.name: p.value for p in self.params}
             self.params = self._params_for(self.trigger["action"], old)
+        if key == "action" and value == "relay":
+            self.trigger["cooldown_seconds"] = "0"  # repeat every packet
+        self._complete("tags" if key == "tags" else "", value)
+        await self._preview()
 
     @rx.event
-    def set_param(self, name: str, value: str):
+    async def set_param(self, name: str, value: str):
         for p in self.params:
             if p.name == name:
                 p.value = value
+                self._complete("" if p.secret else f"param:{name}", value)
         self.params = list(self.params)
+        await self._preview()
+
+    def _complete(self, field: str, text: str) -> None:
+        """Offer template fields while ``text`` ends in an open ``{``."""
+        spec = next((a for a in self.actions if a["name"] == self.trigger["action"]), {})
+        usable = {"always"}
+        if self.trigger.get("kind") == "event":
+            usable.add("heard")
+        if spec.get("lookup"):
+            usable.add("lookup")
+        names = [f.name for f in self.template_fields if f.when in usable]
+        try:
+            names += list(re.compile(self.trigger.get("match_text", "")).groupindex)
+        except re.error:
+            pass
+        found = completions(text, names) if field else None
+        if not found or not found[1]:
+            self.complete_for, self.completions = "", []
+            return
+        info = {f.name: f for f in self.template_fields}
+        self.complete_for = field
+        self.completions = [
+            info.get(n, FieldRow(name=n, description="from the regex")) for n in found[1]
+        ][:12]
 
     @rx.event
-    @handles_api_errors
-    async def save_trigger(self):
+    async def complete(self, name: str):
+        """Finish the open ``{`` in the field being completed with ``{name}``."""
+        field = self.complete_for
+        if field == "tags":
+            text = self.trigger["tags"]
+        else:
+            text = next((p.value for p in self.params if f"param:{p.name}" == field), "")
+        found = completions(text, [name])
+        if found is None:
+            return
+        text = text[: found[0]] + "{" + name + "}"
+        self.complete_for, self.completions = "", []
+        if field == "tags":
+            self.trigger["tags"] = text
+        else:
+            for p in self.params:
+                if f"param:{p.name}" == field:
+                    p.value = text
+            self.params = list(self.params)
+        await self._preview()
+
+    def _trigger_body(self) -> dict[str, t.Any]:
+        """The trigger as the API takes it; ValueError for a bad number."""
         tr = self.trigger
         try:
             interval = (
@@ -724,23 +809,67 @@ class StationState(AuthState):
             within = float(tr["within_km"]) if tr["within_km"].strip() else None
             cooldown = int(tr["cooldown_seconds"] or 0)
         except ValueError:
-            return rx.toast.error("interval, distance and cooldown are numbers")
-        body = {
+            raise ValueError("interval, distance and cooldown are numbers") from None
+        return {
             "name": tr["name"].strip(),
             "kind": tr["kind"],
             "action": tr["action"],
             "enabled": tr["enabled"] == "true",
             "interval_seconds": interval if tr["kind"] == "schedule" else None,
             "fire_on_start": tr["fire_on_start"] == "true",
-            "event_type": tr["event_type"],
-            "match_from": tr["match_from"].strip(),
+            "match_tags": _split_tags(tr["match_tags"]),
             "match_text": tr["match_text"],
+            "days": tr["days"].strip(),
+            "start_time": tr["start_time"].strip(),
+            "end_time": tr["end_time"].strip(),
             "within_km": within,
             "cooldown_seconds": cooldown,
             "params": {p.name: p.value for p in self.params},
+            "tags": _split_tags(tr["tags"]),
         }
-        if tr["tags"].strip() or self.trigger_id:
-            body["tags"] = _split_tags(tr["tags"])
+
+    async def _preview(self) -> None:
+        """Find the latest packet the trigger matches, and fill in its action."""
+        try:
+            body = self._trigger_body()
+            r = await self.api(
+                "POST", f"/api/stations/{self.station_id}/triggers/preview", json=body
+            )
+        except (ValueError, ApiError) as exc:
+            self.sample_note = str(exc)
+            return
+        packet = r["packet"]
+        self.sample_tnc2 = packet["tnc2"] if packet else ""
+        self.sample_port = packet["port"] if packet else ""
+        self.sample_at = packet["at"] if packet else ""
+        self.sample_tags = " ".join(packet["tags"]) if packet else ""
+        if packet or self.trigger.get("kind") != "event":
+            self.sample_note = ""
+        else:
+            self.sample_note = (
+                f"None of the last {r['scanned']} packets heard on this station's "
+                "ports match yet."
+                if r["scanned"]
+                else "Nothing heard on this station's ports yet."
+            )
+        for p in self.params:
+            got = r["params"].get(p.name)
+            p.preview = got["value"] if got else ""
+            p.preview_error = got["error"] if got else ""
+        self.params = list(self.params)
+        self.preview_output = r["output"]
+        self.preview_tags = " ".join(r["tags"])
+        self.preview_tags_error = r["tags_error"]
+
+    @rx.event
+    @handles_api_errors
+    async def save_trigger(self):
+        try:
+            body = self._trigger_body()
+        except ValueError as exc:
+            return rx.toast.error(str(exc))
+        if not body["tags"] and not self.trigger_id:
+            del body["tags"]  # the API's default: user:<me>
         if self.trigger_id:
             await self.api("PATCH", f"/api/triggers/{self.trigger_id}", json=body)
         else:
@@ -807,26 +936,28 @@ def _when(tr: dict[str, t.Any]) -> str:
     """
     A trigger's condition in words.
 
-    >>> _when({"kind": "schedule", "interval_seconds": 21600})
+    >>> _when({"kind": "schedule", "interval_seconds": 21600, "days": "", "start_time": "",
+    ...        "end_time": ""})
     'every 6 h'
-    >>> _when({"kind": "event", "event_type": "message", "match_from": "N0CALL-*",
-    ...        "match_text": "^ping", "within_km": None})
-    'message to me from N0CALL-* matching /^ping/'
+    >>> _when({"kind": "event", "match_tags": ["type:message", "to:me"],
+    ...        "match_text": "^ping", "within_km": None, "days": "sat",
+    ...        "start_time": "08:00", "end_time": ""})
+    'type:message to:me matching /^ping/ sat from 08:00'
     """
     if tr["kind"] == "schedule":
-        return every(tr["interval_seconds"])
-    what = (
-        "message to me" if tr["event_type"] == "message" else f"{tr['event_type']} packet"
-    )
-    if tr["event_type"] == "any":
-        what = "any packet"
-    parts = [what]
-    if tr["match_from"]:
-        parts.append(f"from {tr['match_from']}")
-    if tr["match_text"]:
-        parts.append(f"matching /{tr['match_text']}/")
-    if tr["within_km"]:
-        parts.append(f"within {tr['within_km']:g} km")
+        parts = [every(tr["interval_seconds"])]
+    else:
+        parts = [" ".join(tr["match_tags"]) or "any packet"]
+        if tr["match_text"]:
+            parts.append(f"matching /{tr['match_text']}/")
+        if tr["within_km"]:
+            parts.append(f"within {tr['within_km']:g} km")
+    if tr["days"]:
+        parts.append(tr["days"])
+    if tr["start_time"]:
+        parts.append(f"from {tr['start_time']}")
+    if tr["end_time"]:
+        parts.append(f"until {tr['end_time']}")
     return " ".join(parts)
 
 

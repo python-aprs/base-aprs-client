@@ -13,25 +13,27 @@ tags, running on any number of ports. Each ``StationRunner`` has an
 station sends to the ``Supervisor``. Moving a station between ports changes
 the link's port list, so nothing reconnects.
 
-Everything a station sends (acks and retries included) goes out on each of
-its ports through ``Supervisor.transmit``: the packet is tagged (see
-``policies``), the user and global policies run on it, and it's written to
-the port, held back, or deferred.
+Every packet a port hears is tagged as it's decoded (see ``events``), and
+event triggers match on those tags.
+
+Everything a station sends (acks and retries included) goes out on its
+ports through ``Supervisor.transmit``: on each of them, or on the ones its
+trigger's ``port:`` tags name. The packet is tagged (see ``policies``), the
+user and global policies run on it, and it's written to the port, held
+back, or deferred.
 """
 
 import asyncio
 import contextvars
 import datetime
-import fnmatch
 import logging
 import math
-import re
 import time
 import typing as t
-from collections import deque
+from collections import OrderedDict, deque
 
 import attrs
-from aprs import APRSFrame, Message, Position
+from aprs import APRSFrame, Position
 from sqlalchemy import delete, func, or_, select, update
 
 from base_aprs_client import AsyncClient, MaximumRetryExceeded, MessageRejected
@@ -39,12 +41,12 @@ from base_aprs_client.aio import ReconnectPolicy, connector_from_url
 from base_aprs_client.common import path_split, truncate_message
 from base_aprs_client.store import utcnow
 
-from .actions import ACTIONS, ActionError, age
+from .actions import ACTIONS, ActionError, Params, age
+from .events import frame_tags, heard_tags, match, port_values, rx_tags
 from .models import (
     Database,
     HeardPosition,
     PacketLog,
-    PacketType,
     Policy,
     Port,
     Station,
@@ -56,15 +58,17 @@ from .models import (
     User,
 )
 from .packets import (
+    RelayError,
     classify,
-    destination,
-    distance_km,
+    digipeat,
+    gate_to_aprsis,
+    gate_to_rf,
     map_url,
     packet_values,
     same_call,
     symbol,
 )
-from .policies import OutPacket, PolicyEngine, Verdict
+from .policies import OutPacket, PolicyEngine, Verdict, in_schedule, tag_matches
 from .templates import TemplateError, render
 
 logger = logging.getLogger(__name__)
@@ -196,8 +200,19 @@ class StationLink:
         self.transport = self  # AsyncClient.close() closes the transport
         self._queue: asyncio.Queue[APRSFrame | None] = asyncio.Queue(maxsize=10_000)
         self._seen: dict[tuple[str, bytes], float] = {}
+        self._origins: OrderedDict[int, tuple[APRSFrame, Port | None, frozenset[str]]]
+        self._origins = OrderedDict()
 
-    def feed(self, frame: APRSFrame) -> None:
+    def origin(self, frame: APRSFrame) -> tuple[Port | None, frozenset[str]]:
+        """The port that heard ``frame``, and the tags it got there."""
+        found = self._origins.get(id(frame))
+        if found is None or found[0] is not frame:
+            return None, frozenset()
+        return found[1], found[2]
+
+    def feed(
+        self, frame: APRSFrame, port: Port | None = None, tags: t.Iterable[str] = ()
+    ) -> None:
         """A port heard ``frame``; pass it on unless it's a recent duplicate."""
         now = time.monotonic()
         key = (str(frame.source).upper(), bytes(frame.info))
@@ -209,6 +224,10 @@ class StationLink:
             self._seen = {k: v for k, v in self._seen.items() if v >= horizon}
         if self._queue.full():
             self._queue.get_nowait()
+        # the client hands this same frame object to _on_frame
+        self._origins[id(frame)] = (frame, port, frozenset(tags))
+        while len(self._origins) > 1000:
+            self._origins.popitem(last=False)
         self._queue.put_nowait(frame)
 
     async def read(self) -> t.AsyncIterator[APRSFrame]:
@@ -334,7 +353,6 @@ class StationRunner:
         s = self.config.station
         client = AsyncClient(mycall=s.callsign, default_path=s.path, reconnect=None)
         client.on_frame(self._on_frame)
-        client.on_message(self._on_message)
         await client.start(protocol=self.link)  # ty: ignore[invalid-argument-type]
         self.client = client
         self._start_schedules()
@@ -387,67 +405,45 @@ class StationRunner:
             # wait for a port rather than logging a failure each interval
             while not self.on_air() and not self._closing:
                 await asyncio.sleep(2.0)
-            await self.fire(trigger)
+            if in_schedule(trigger, datetime.datetime.now()):
+                await self.fire(trigger)
             await asyncio.sleep(max(interval - (time.monotonic() - started), 1.0))
 
     # -- receiving --
 
     def _on_frame(self, frame: APRSFrame) -> None:
+        """Every packet the station hears (a repeated message only once)."""
         self.status.rx += 1
         self.status.last_rx = utcnow()
-        kind = classify(frame.info)
-        if kind != PacketType.MESSAGE:  # messages to us come through _on_message
-            self._dispatch(frame, kind, packet_values(frame))
-
-    def _on_message(self, message: Message, frame: APRSFrame) -> None:
-        self._dispatch(frame, PacketType.MESSAGE, packet_values(frame))
-
-    def _dispatch(self, frame: APRSFrame, kind: PacketType, values: dict) -> None:
         source = str(frame.source)
         if same_call(source, self.config.station.callsign):
             return  # never fire on our own packets
-        for trigger in self.config.triggers:
-            if trigger.kind != TriggerKind.EVENT or not trigger.enabled:
+        port, tags = self.link.origin(frame)
+        config = self.config
+        tags = heard_tags(tags, frame, config.station, config.owner)
+        values = packet_values(frame) | port_values(port)
+        kind = values["type"]
+        now = time.monotonic()
+        for trigger in config.triggers:
+            if not trigger.enabled:
                 continue
-            groups = self.matches(trigger, kind, values)
-            if groups is None:
+            found = match(trigger, tags, values, config.station)
+            if found is None:
                 continue
-            key = (trigger.id, source.upper())
-            now = time.monotonic()
-            cooldown = max(float(trigger.cooldown_seconds), MIN_REFIRE_SECONDS)
-            if now - self._cooldowns.get(key, -math.inf) < cooldown:
+            # a trigger never fires twice in a row on the same kind of packet
+            # from the same sender this fast: that stops two auto-responders
+            # answering each other forever
+            key = (trigger.id, source.upper(), kind)
+            if now - self._cooldowns.get(key, -math.inf) < MIN_REFIRE_SECONDS:
                 continue
+            if trigger.cooldown_seconds:
+                per_sender = (trigger.id, source.upper(), "")
+                last = self._cooldowns.get(per_sender, -math.inf)
+                if now - last < trigger.cooldown_seconds:
+                    continue
+                self._cooldowns[per_sender] = now
             self._cooldowns[key] = now
-            self._spawn(self.fire(trigger, frame, groups))
-
-    def matches(
-        self, trigger: Trigger, kind: PacketType, values: dict
-    ) -> dict[str, str] | None:
-        """The regex groups if ``trigger`` matches the packet, else None."""
-        if trigger.event_type != PacketType.ANY and trigger.event_type != kind:
-            return None
-        if trigger.match_from and not fnmatch.fnmatchcase(
-            values["from"].upper(), trigger.match_from.strip().upper()
-        ):
-            return None
-        groups: dict[str, str] = {}
-        if trigger.match_text:
-            try:
-                match = re.search(trigger.match_text, values["text"], re.IGNORECASE)
-            except re.error:
-                return None
-            if match is None:
-                return None
-            groups = {k: v or "" for k, v in match.groupdict().items()}
-        if trigger.within_km is not None:
-            s = self.config.station
-            if values["lat"] is None or s.latitude is None or s.longitude is None:
-                return None
-            km = distance_km(s.latitude, s.longitude, values["lat"], values["lon"])
-            if km > trigger.within_km:
-                return None
-            groups["km"] = f"{km:.1f}"
-        return groups
+            self._spawn(self.fire(trigger, frame, found | port_values(port)))
 
     # -- firing --
 
@@ -464,18 +460,18 @@ class StationRunner:
         """Run ``trigger``'s action (or ``action`` with ``params``) and log the run."""
         name = action or (trigger.action if trigger else "")
         spec = ACTIONS.get(name)
-        firing = Firing(self, trigger, packet, extra)
-        tags = {"origin:trigger" if trigger else "origin:manual"}
-        if trigger is not None:
-            tags |= {f"trigger:{trigger.name}", *trigger.tags}
-        token = TX_TAGS.set(frozenset(tags))
+        firing = Firing(self.config, self.supervisor, self, trigger, packet, extra)
+        token = TX_TAGS.set(frozenset())
         try:
             if spec is None:
                 raise ActionError(f"unknown action {name!r}")
+            TX_TAGS.set(firing.tags())
             checked = spec.check(
                 params if params is not None else trigger.params if trigger else {}
             )
-            detail = await spec.run(firing, checked)
+            detail = await spec.run(
+                firing, Params(checked, firing.render, spec.secret_params())
+            )
             ok = True
         except (ActionError, TemplateError, ValueError) as exc:
             detail, ok = str(exc), False
@@ -513,36 +509,62 @@ class Firing:
 
     def __init__(
         self,
-        runner: StationRunner,
-        trigger: Trigger | None,
+        config: StationConfig,
+        supervisor: "Supervisor",
+        runner: StationRunner | None = None,
+        trigger: Trigger | None = None,
         packet: APRSFrame | None = None,
         extra: dict[str, t.Any] | None = None,
     ) -> None:
-        self.runner = runner
+        self.config = config
+        self.supervisor = supervisor
+        self._runner = runner
         self.trigger = trigger
         self.packet = packet
-        self.station = runner.config.station
+        self.station = config.station
         now = datetime.datetime.now().astimezone()
         self.values: dict[str, t.Any] = {
             "call": self.station.callsign,
             "name": self.station.name,
+            "path": self.station.path,
             "time": now.strftime("%H:%M"),
             "date": now.strftime("%Y-%m-%d"),
             "utc": utcnow().strftime("%Y-%m-%dT%H:%MZ"),
         }
         if packet is not None:
-            self.values |= packet_values(packet)
+            self.values |= packet_values(packet) | {"port": "", "port_url": ""}
         if extra:
             self.values |= extra
+
+    @property
+    def runner(self) -> StationRunner:
+        if self._runner is None:
+            raise ActionError("the station is off")
+        return self._runner
 
     def render(self, template: str) -> str:
         return render(template, self.values)
 
+    def tags(self) -> frozenset[str]:
+        """The tags for what this firing sends: its trigger's, filled in."""
+        tags = {"origin:trigger" if self.trigger else "origin:manual"}
+        if self.trigger is not None:
+            tags.add(f"trigger:{self.trigger.name}")
+            for tag in self.trigger.tags:
+                try:
+                    rendered = self.render(tag).strip()
+                except TemplateError as exc:
+                    raise ActionError(f"tag {tag!r}: {exc}") from exc
+                if rendered:
+                    tags.add(rendered)
+        return frozenset(tags)
+
     def _client(self) -> AsyncClient:
-        if self.runner.client is None:
+        runner = self.runner
+        if runner.client is None:
             raise ActionError("the station is off")
-        self.runner.last_outcomes = []
-        return self.runner.client
+        runner.last_outcomes = []
+        return runner.client
 
     def _sent(self) -> str:
         """What happened to the packet just sent, on each port."""
@@ -576,6 +598,34 @@ class Firing:
         self._client().send_bulletin(text, id=id or "0")
         return self._sent()
 
+    def relay(self, mode: str, aliases: str = "WIDE", path: str = "") -> str:
+        """Send the packet heard again: digipeated, gated, or as it was."""
+        frame = self.relayed(mode, aliases, path)
+        self._client()  # the station must be on
+        self.supervisor.transmit(self.runner, frame)
+        return self._sent()
+
+    def relayed(self, mode: str, aliases: str = "WIDE", path: str = "") -> APRSFrame:
+        """The packet heard, as ``relay`` would send it."""
+        assert self.packet is not None
+        call = self.station.callsign
+        try:
+            if mode == "digipeat":
+                frame = digipeat(self.packet, call, aliases)
+            elif mode == "igate":
+                frame = gate_to_aprsis(self.packet, call)
+            elif mode == "third-party":
+                frame = gate_to_rf(self.packet, call, path or self.station.path)
+            elif mode == "as-is":
+                frame = self.packet
+            else:
+                raise ActionError(
+                    f"how to relay {mode!r}? digipeat, igate, third-party or as-is"
+                )
+        except RelayError as exc:
+            raise ActionError(f"not relayed: {exc}") from exc
+        return frame
+
     async def send_message(self, to: str, text: str, ack: bool = False) -> str:
         to = to.strip().upper()
         if not to or not text:
@@ -604,9 +654,7 @@ class Firing:
         on any port the station's owner can use. False if none was heard.
         """
         self.values["pos_call"] = callsign
-        heard = await self.runner.supervisor.last_position(
-            self.station.owner_id, callsign
-        )
+        heard = await self.supervisor.last_position(self.station.owner_id, callsign)
         if heard is None:
             s = self.station
             if not (same_call(callsign, s.callsign) and s.latitude is not None):
@@ -644,12 +692,9 @@ def packet_tags(frame: APRSFrame, config: StationConfig) -> set[str]:
     >>> sorted(packet_tags(APRSFrame.from_str("KF7HVM-5>APRS::N7DEM-5  :hi{1"), config))
     ['dest:N7DEM-5', 'net:tue', 'src:KF7HVM-5', 'station:My Mobile', 'type:message', 'user:kf7hvm']
     """
-    return {
+    return frame_tags(frame) | {
         f"user:{config.owner}",
         f"station:{config.station.name}",
-        f"src:{frame.source}",
-        f"dest:{destination(frame)}",
-        f"type:{classify(frame.info).value}",
         *config.station.tags,
     }
 
@@ -767,6 +812,7 @@ class Supervisor:
 
     def on_receive(self, port: PortRunner, frame: APRSFrame) -> None:
         kind = classify(frame.info)
+        tags = rx_tags(frame, port.port)
         self._log.append(
             PacketLog(
                 direction="rx",
@@ -774,6 +820,7 @@ class Supervisor:
                 packet_type=kind,
                 source=str(frame.source),
                 port_id=port.port.id,
+                tags=sorted(tags),
             )
         )
         values = packet_values(frame)
@@ -790,7 +837,7 @@ class Supervisor:
         self._flush_wakeup.set()
         for runner in self.stations.values():
             if port.port.id in runner.config.port_ids:
-                runner.link.feed(frame)
+                runner.link.feed(frame, port.port, tags)
 
     # -- sending --
 
@@ -802,6 +849,7 @@ class Supervisor:
         config = station.config
         tags = packet_tags(frame, config) | TX_TAGS.get()
         outcomes: list[Outcome] = []
+        port_ids = config.port_ids if config.station.transmit else []
         if not config.station.transmit:
             outcomes.append(
                 self._held(station, None, frame, tags, "station is receive only")
@@ -810,7 +858,12 @@ class Supervisor:
             outcomes.append(
                 self._held(station, None, frame, tags, "station has no ports")
             )
-        for port_id in config.port_ids if config.station.transmit else []:
+        else:
+            port_ids, missing = self._route(config.port_ids, tags)
+            for pattern in missing:
+                reason = f"{pattern} is not one of this station's ports"
+                outcomes.append(self._held(station, None, frame, tags, reason))
+        for port_id in port_ids:
             row = self.port_rows.get(port_id)
             name = row.name if row else f"port {port_id}"
             if row is None or not row.enabled:
@@ -826,6 +879,29 @@ class Supervisor:
             outcomes.append(self._send(packet))
         station.last_outcomes = outcomes
         return outcomes
+
+    def _route(self, port_ids: list[int], tags: set[str]) -> tuple[list[int], list[str]]:
+        """
+        The station ports a packet goes out on: all of them, or the ones its
+        ``port:`` tags name (by name or URL, globs work). Also the ``port:``
+        tags that name none of the station's ports.
+        """
+        wanted = [tag for tag in tags if tag.lower().startswith("port:")]
+        if not wanted:
+            return port_ids, []
+        chosen: list[int] = []
+        missing: list[str] = []
+        for pattern in sorted(wanted):
+            hits = [
+                pid
+                for pid in port_ids
+                if (row := self.port_rows.get(pid)) is not None
+                and tag_matches(pattern, {f"port:{row.name}", f"port:{row.url}"})
+            ]
+            if not hits:
+                missing.append(pattern)
+            chosen += [pid for pid in hits if pid not in chosen]
+        return [pid for pid in port_ids if pid in chosen], missing
 
     def _send(self, packet: OutPacket) -> Outcome:
         row = self.port_rows[packet.port_id or 0]
@@ -964,6 +1040,103 @@ class Supervisor:
     def port_status(self, port_id: int) -> PortStatus:
         runner = self.ports.get(port_id)
         return runner.status if runner else PortStatus()
+
+    async def preview(
+        self, station_id: int, trigger: Trigger, limit: int = 1000
+    ) -> dict[str, t.Any]:
+        """
+        Try ``trigger`` without running it: the most recent packet heard on
+        the station's ports that it matches (within the last ``limit``), and
+        its action's parameters and tags filled in from that packet.
+        """
+        config = await StationConfig.load(self.db, station_id)
+        if config is None:
+            raise ActionError("no such station")
+        station = config.station
+        await self._flush()
+        sample: dict[str, t.Any] | None = None
+        frame: APRSFrame | None = None
+        extra: dict[str, t.Any] = {}
+        scanned = 0
+        if trigger.kind == TriggerKind.EVENT and config.port_ids:
+            rows = await self.db.all(
+                select(PacketLog)
+                .where(
+                    PacketLog.direction == "rx",
+                    PacketLog.port_id.in_(config.port_ids),
+                )
+                .order_by(PacketLog.id.desc())
+                .limit(limit)
+            )
+            for row in rows:
+                scanned += 1
+                try:
+                    heard = APRSFrame.from_str(row.tnc2)
+                except Exception:  # pylint: disable=broad-except
+                    continue
+                if same_call(str(heard.source), station.callsign):
+                    continue
+                port = self.port_rows.get(row.port_id or 0)
+                tags = heard_tags(rx_tags(heard, port), heard, station, config.owner)
+                values = packet_values(heard) | port_values(port)
+                found = match(trigger, tags, values, station, schedule=False)
+                if found is None:
+                    continue
+                frame, extra = heard, found | port_values(port)
+                sample = {
+                    "tnc2": row.tnc2,
+                    "at": row.at,
+                    "port": port.name if port else "",
+                    "tags": sorted(tags),
+                }
+                break
+        firing = Firing(config, self, None, trigger, frame, extra)
+        spec = ACTIONS.get(trigger.action)
+        params: dict[str, dict[str, str]] = {}
+        if spec is not None:
+            raw = {
+                p.name: str(trigger.params.get(p.name, "") or p.default)
+                for p in spec.params
+            }
+            names = [p.name for p in spec.params if not p.secret]
+            if spec.lookup in names:  # look up first, as the action does
+                names.remove(spec.lookup)
+                names.insert(0, spec.lookup)
+            for name in names:
+                try:
+                    value = firing.render(raw[name])
+                    params[name] = {"value": value, "error": ""}
+                except TemplateError as exc:
+                    params[name] = {"value": "", "error": str(exc)}
+                    continue
+                if name == spec.lookup and value.strip():
+                    callsign = value.strip().upper()
+                    if not await firing.lookup_position(callsign):
+                        params[name]["error"] = f"no position heard from {callsign} yet"
+        try:
+            tags, tags_error = sorted(firing.tags()), ""
+        except ActionError as exc:
+            tags, tags_error = [], str(exc)
+        output = ""
+        if trigger.action == "relay" and frame is not None and "mode" in params:
+            try:
+                relayed = firing.relayed(
+                    params["mode"]["value"].strip().lower(),
+                    params.get("aliases", {}).get("value", "WIDE"),
+                    params.get("path", {}).get("value", ""),
+                )
+                output = f"would send {relayed}"
+            except ActionError as exc:
+                output = str(exc)
+        return {
+            "output": output,
+            "packet": sample,
+            "scanned": scanned,
+            "values": {k: "" if v is None else str(v) for k, v in firing.values.items()},
+            "params": params,
+            "tags": tags,
+            "tags_error": tags_error,
+        }
 
     async def fire(self, trigger: Trigger) -> TriggerRun:
         """Fire ``trigger`` now, by hand (an event trigger gets no packet)."""

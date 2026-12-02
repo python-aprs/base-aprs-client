@@ -172,19 +172,25 @@ class Trigger(Base):
     """A name from ``actions.ACTIONS``."""
     params: Mapped[dict[str, t.Any]] = mapped_column(default_factory=dict)
     enabled: Mapped[bool] = mapped_column(default=True)
-    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
-    """Added to every packet this trigger sends."""
     # schedule
     interval_seconds: Mapped[int | None] = mapped_column(default=None)
     fire_on_start: Mapped[bool] = mapped_column(default=False)
     """Fire a few seconds after the station starts, then every interval."""
-    # event: every condition that is set must match
-    event_type: Mapped[PacketType] = mapped_column(default=PacketType.MESSAGE)
-    """For ``message``, only messages addressed to this station match."""
-    match_from: Mapped[str] = mapped_column(default="")
-    """Callsign glob, such as ``KF7HVM-*``; empty matches anyone."""
+    tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    """Added to every packet this trigger sends. Templates, filled from the
+    firing's values: ``port:{port}`` answers on the port a packet came in on.
+    ``port:`` tags pick the station ports it sends on."""
+    # when: every condition that is set must match (see ``events``)
+    match_tags: Mapped[list[str]] = mapped_column(JSON, default_factory=list)
+    """Tag patterns a heard packet must match, as in policies: ``type:message``,
+    ``to:me``, ``src:KF7HVM-*``, ``port:Home TNC``, ``!type:ack``."""
     match_text: Mapped[str] = mapped_column(default="")
     """Regex searched in the message text, status or comment (case-insensitive)."""
+    days: Mapped[str] = mapped_column(default="")
+    """Days it fires on, such as ``mon,tue``; empty means every day."""
+    start_time: Mapped[str] = mapped_column(default="")
+    """Local ``HH:MM`` it starts firing; a window can cross midnight."""
+    end_time: Mapped[str] = mapped_column(default="")
     within_km: Mapped[float | None] = mapped_column(default=None)
     """Only packets positioned this close to the station's own position."""
     cooldown_seconds: Mapped[int] = mapped_column(default=0)

@@ -3,10 +3,10 @@
 import reflex as rx
 
 from .state import (
-    EVENT_TYPES,
     SYMBOLS,
     AdminState,
     AuthState,
+    FieldRow,
     HeardRow,
     PacketRow,
     ParamRow,
@@ -512,16 +512,138 @@ def trigger_row(tr: TriggerRow) -> rx.Component:
     )
 
 
+def completion_chips(field: str | rx.Var) -> rx.Component:
+    """Template fields to finish an open ``{`` with, under the field being typed in."""
+    S = StationState
+    return rx.cond(
+        S.complete_for == field,
+        rx.flex(
+            rx.foreach(
+                S.completions,
+                lambda f: rx.tooltip(
+                    rx.button(
+                        "{" + f.name + "}",
+                        size="1",
+                        variant="soft",
+                        on_click=S.complete(f.name),
+                    ),
+                    content=f.description,
+                ),
+            ),
+            spacing="1",
+            wrap="wrap",
+        ),
+    )
+
+
+def preview_line(value: rx.Var, error: rx.Var) -> rx.Component:
+    return rx.cond(
+        error != "",
+        rx.text(error, size="1", color_scheme="red"),
+        rx.cond(
+            value != "",
+            rx.text("→ ", rx.code(value, size="1"), size="1", color_scheme="gray"),
+        ),
+    )
+
+
 def param_field(p: ParamRow) -> rx.Component:
-    return labeled(
-        p.label + rx.cond(p.required, " *", ""),
-        rx.input(
-            value=p.value,
-            type=rx.cond(p.secret, "password", "text"),
-            on_change=lambda v: StationState.set_param(p.name, v),
+    return rx.vstack(
+        labeled(
+            p.label + rx.cond(p.required, " *", ""),
+            rx.input(
+                value=p.value,
+                type=rx.cond(p.secret, "password", "text"),
+                on_change=lambda v: StationState.set_param(p.name, v),
+                width="100%",
+            ),
+            p.help,
+        ),
+        completion_chips("param:" + p.name),
+        preview_line(p.preview, p.preview_error),
+        spacing="1",
+        width="100%",
+    )
+
+
+def field_row(f: FieldRow) -> rx.Component:
+    return rx.table.row(
+        rx.table.cell(rx.code("{" + f.name + "}"), white_space="nowrap"),
+        rx.table.cell(f.description),
+        rx.table.cell(rx.text(f.available, size="1", color_scheme="gray")),
+    )
+
+
+def fields_reference() -> rx.Component:
+    """Every template field, in a popover."""
+    return rx.popover.root(
+        rx.popover.trigger(
+            rx.button(rx.icon("braces"), "Template fields", size="1", variant="ghost")
+        ),
+        rx.popover.content(
+            rx.text(
+                "Every action field and tag is a template: type { to pick a field. "
+                "Add a format after a colon, like {lat:.4f}.",
+                size="1",
+                color_scheme="gray",
+            ),
+            rx.table.root(
+                rx.table.body(rx.foreach(StationState.template_fields, field_row)),
+                size="1",
+            ),
+            max_height="24em",
+            overflow_y="auto",
+            max_width="36em",
+        ),
+    )
+
+
+def sample_packet() -> rx.Component:
+    """The latest packet the trigger matches, as it's being edited."""
+    S = StationState
+    return rx.card(
+        rx.vstack(
+            rx.hstack(
+                rx.text("Latest match", size="2", weight="medium"),
+                rx.spacer(),
+                rx.cond(
+                    S.sample_at != "",
+                    rx.text(
+                        "on ",
+                        S.sample_port,
+                        ", ",
+                        ago(S.sample_at),
+                        size="1",
+                        color_scheme="gray",
+                    ),
+                ),
+                width="100%",
+            ),
+            rx.cond(
+                S.sample_tnc2 != "",
+                rx.vstack(
+                    rx.code(S.sample_tnc2, size="1", word_break="break-all"),
+                    rx.text(S.sample_tags, size="1", color_scheme="gray"),
+                    spacing="1",
+                ),
+                rx.text(S.sample_note, size="1", color_scheme="gray"),
+            ),
+            spacing="2",
             width="100%",
         ),
-        p.help,
+        variant="surface",
+        width="100%",
+    )
+
+
+def when_fields(f: rx.Var, set_) -> rx.Component:
+    return rx.grid(
+        labeled("Days", text_field(f, set_, "days", placeholder="every day")),
+        labeled("From", text_field(f, set_, "start_time", placeholder="HH:MM")),
+        labeled("Until", text_field(f, set_, "end_time", placeholder="HH:MM")),
+        columns="3",
+        spacing="3",
+        width="100%",
     )
 
 
@@ -537,35 +659,25 @@ def trigger_dialog() -> rx.Component:
             width="100%",
         ),
         check_field(f, set_, "fire_on_start", "Also fire when the station starts"),
+        when_fields(f, set_),
         spacing="3",
         width="100%",
     )
     event = rx.vstack(
-        rx.grid(
-            labeled(
-                "When it hears",
-                rx.select(
-                    EVENT_TYPES,
-                    value=f["event_type"],
-                    on_change=lambda v: set_("event_type", v),
-                ),
-                rx.cond(
-                    f["event_type"] == "message", "Messages addressed to this station", ""
-                ),
-            ),
-            labeled(
-                "From",
-                text_field(f, set_, "match_from", placeholder="anyone, or N0CALL-*"),
-            ),
-            columns="2",
-            spacing="3",
-            width="100%",
+        labeled(
+            "When it hears a packet tagged",
+            text_field(f, set_, "match_tags", placeholder="type:message, to:me"),
+            "Like policies: type:, src:, dest:, port:, station:, user:, to:me (a "
+            "message for this station), and the port's tags. Globs work "
+            "(src:KF7HVM-*); !tag means without it. Empty: any packet.",
         ),
         labeled(
             "Text matching (regex)",
             text_field(f, set_, "match_text", placeholder="^where (?P<who>\\S+)"),
-            "Searched in the message, status or comment. Named groups become template fields.",
+            "Searched in the message, status or comment. Named groups become "
+            "template fields.",
         ),
+        when_fields(f, set_),
         rx.grid(
             labeled(
                 "Within (km)",
@@ -578,6 +690,7 @@ def trigger_dialog() -> rx.Component:
             spacing="3",
             width="100%",
         ),
+        sample_packet(),
         spacing="3",
         width="100%",
     )
@@ -601,8 +714,15 @@ def trigger_dialog() -> rx.Component:
                 ),
                 rx.cond(f["kind"] == "schedule", schedule, event),
                 rx.divider(),
+                rx.hstack(
+                    rx.text("Then", size="2", weight="medium"),
+                    rx.spacer(),
+                    fields_reference(),
+                    width="100%",
+                    align="center",
+                ),
                 labeled(
-                    "Then",
+                    "",
                     rx.select.root(
                         rx.select.trigger(width="100%"),
                         rx.select.content(
@@ -619,10 +739,32 @@ def trigger_dialog() -> rx.Component:
                     S.action_description,
                 ),
                 rx.foreach(S.params, param_field),
-                labeled(
-                    "Tags",
-                    text_field(f, set_, "tags", placeholder="origin:net"),
-                    "Added to the packets it sends, for policies to match",
+                rx.cond(
+                    S.preview_output != "",
+                    rx.text(
+                        rx.code(
+                            S.preview_output,
+                            size="1",
+                            word_break="break-all",
+                            color_scheme=rx.cond(
+                                S.preview_output.startswith("would send"), "green", "red"
+                            ),
+                        ),
+                        size="1",
+                    ),
+                ),
+                rx.vstack(
+                    labeled(
+                        "Tags",
+                        text_field(f, set_, "tags", placeholder="user:you, port:{port}"),
+                        "Added to what it sends, for policies to match. port: tags "
+                        "send only on those of the station's ports (port:{port}: the "
+                        "one the packet came in on).",
+                    ),
+                    completion_chips("tags"),
+                    preview_line(S.preview_tags, S.preview_tags_error),
+                    spacing="1",
+                    width="100%",
                 ),
                 check_field(f, set_, "enabled", "Enabled"),
                 rx.hstack(
@@ -636,7 +778,7 @@ def trigger_dialog() -> rx.Component:
                 spacing="3",
                 width="100%",
             ),
-            max_width="40em",
+            max_width="44em",
         ),
         open=S.trigger_open,
         on_open_change=S.set_trigger_open,

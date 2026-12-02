@@ -100,7 +100,7 @@ async def test_event_trigger_auto_replies(api, sim, peer):
         "triggers",
         name="pong",
         kind="event",
-        event_type="message",
+        match_tags=["type:message", "to:me"],
         match_text=r"^ping (?P<word>\w+)",
         action="reply",
         params={"text": "pong {word} from {call}"},
@@ -366,3 +366,132 @@ async def test_throttle_survives_a_restart(api, sim, peer):
     await eventually(lambda: sup.stations[sid].on_air())
     r = (await api.post(send, json={"kind": "status", "text": "two"})).json()
     assert not r["ok"] and "dropped" in r["detail"]
+
+
+def supervisor(api):
+    return api._transport.app.state.supervisor
+
+
+def hear(api, port_id, tnc2):
+    """Pretend ``port_id`` heard a packet."""
+    sup = supervisor(api)
+    sup.on_receive(sup.ports[port_id], APRSFrame.from_str(tnc2))
+
+
+async def tx_rows(api, sid, n=1):
+    async def sent():
+        rows = (await api.get(f"/api/stations/{sid}/packets?direction=tx")).json()
+        return rows if len(rows) >= n else None
+
+    return await eventually(sent)
+
+
+async def test_digipeats_from_one_port_onto_another(api, sim, peer):
+    rx = await make_port(api, sim, name="rx-hf", login="N0CALL-60")
+    tx = await make_port(api, sim, name="tx-serial1", login="N0CALL-61")
+    sid = await make_station(api, sim, port_ids=[rx, tx], callsign="N0CALL-10")
+    await add(
+        api,
+        sid,
+        "triggers",
+        name="digi",
+        kind="event",
+        match_tags=["port:rx-*", "!type:message"],
+        action="relay",
+        params={"mode": "digipeat"},
+        tags=["port:tx-serial1"],
+    )
+    hear(api, rx, "KF7HVM-9>APRS,WIDE1-1,WIDE2-1:>digi me")
+    (row,) = await tx_rows(api, sid)
+    assert row["tnc2"] == "KF7HVM-9>APRS,N0CALL-10,WIDE1*,WIDE2-1:>digi me"
+    assert row["port_id"] == tx
+    assert {"port:tx-serial1", "trigger:digi", "src:KF7HVM-9"} <= set(row["tags"])
+    # the copy heard back is a duplicate (and already ours): not repeated again
+    hear(api, rx, row["tnc2"])
+    hear(api, rx, "KF7HVM-9>APRS,WIDE2-2:>again")
+    rows = await tx_rows(api, sid, 2)
+    assert rows[0]["tnc2"] == "KF7HVM-9>APRS,N0CALL-10*,WIDE2-1:>again"
+    await asyncio.sleep(0.5)
+    rows = (await api.get(f"/api/stations/{sid}/packets?direction=tx")).json()
+    assert len(rows) == 2
+
+
+async def test_port_tags_choose_where_it_sends(api, sim, peer):
+    one = await make_port(api, sim, name="one", login="N0CALL-50")
+    two = await make_port(api, sim, name="two", login="N0CALL-51")
+    sid = await make_station(api, sim, port_ids=[one, two])
+    await add(
+        api,
+        sid,
+        "triggers",
+        name="echo",
+        kind="event",
+        match_tags=["type:message", "to:me"],
+        action="reply",
+        params={"text": "heard you on {port}"},
+        tags=["port:{port}"],
+    )
+    hear(api, two, "KF7HVM-9>APRS::N0CALL-10:hi{7")
+    rows = await tx_rows(api, sid, 1)
+    reply = next(r for r in rows if "heard you" in r["tnc2"])
+    assert reply["port_id"] == two and "heard you on two" in reply["tnc2"]
+    assert all(r["port_id"] == two for r in rows if "heard you" in r["tnc2"])
+
+    bad = await add(
+        api,
+        sid,
+        "triggers",
+        name="nowhere",
+        kind="schedule",
+        interval_seconds=3600,
+        action="send_status",
+        params={"text": "x"},
+        tags=["port:nowhere"],
+    )
+    r = (await api.post(f"/api/triggers/{bad['id']}/fire")).json()
+    assert not r["ok"]
+    assert "port:nowhere is not one of this station's ports" in r["detail"]
+
+
+async def test_preview_finds_the_latest_match_and_fills_in_the_action(api, sim):
+    port = await make_port(api, sim, name="rx-hf")
+    sid = await make_station(api, sim, port_ids=[port])
+    hear(api, port, "KF7HVM-9>APRS::N0CALL-10:where KF7HVM-5{1")
+    hear(api, port, "KF7HVM-9>APRS::N0CALL-10:where N7DEM-5{2")
+    hear(api, port, "KF7HVM-9>APRS:>a status")
+    body = {
+        "kind": "event",
+        "action": "reply",
+        "match_tags": ["type:message", "to:me", "port:rx-hf"],
+        "match_text": r"^where (?P<who>\S+)",
+        "params": {"text": "{who} heard on {port}, {bogus}"},
+        "tags": ["port:{port}", "asked:{who}"],
+    }
+    r = await api.post(f"/api/stations/{sid}/triggers/preview", json=body)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["packet"]["tnc2"].endswith("where N7DEM-5{2")
+    assert "to:me" in out["packet"]["tags"] and out["packet"]["port"] == "rx-hf"
+    assert out["values"]["who"] == "N7DEM-5" and out["values"]["from"] == "KF7HVM-9"
+    assert "unknown field {bogus}" in out["params"]["text"]["error"]
+    assert "asked:N7DEM-5" in out["tags"] and "port:rx-hf" in out["tags"]
+
+    body["params"]["text"] = "{who} heard on {port}"
+    body["match_text"] = "^nothing like this"
+    out = (await api.post(f"/api/stations/{sid}/triggers/preview", json=body)).json()
+    assert out["packet"] is None and out["scanned"] >= 3
+    assert "unknown field {who}" in out["params"]["text"]["error"]
+
+
+async def test_preview_shows_what_a_relay_would_send(api, sim):
+    port = await make_port(api, sim, name="rx-hf")
+    sid = await make_station(api, sim, port_ids=[port])
+    hear(api, port, "KF7HVM-9>APRS,WIDE2-2:>status")
+    body = {
+        "kind": "event",
+        "action": "relay",
+        "match_tags": ["port:rx-*"],
+        "params": {"mode": "digipeat"},
+    }
+    out = (await api.post(f"/api/stations/{sid}/triggers/preview", json=body)).json()
+    assert out["output"] == "would send KF7HVM-9>APRS,N0CALL-10*,WIDE2-1:>status"
