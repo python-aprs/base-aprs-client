@@ -94,6 +94,48 @@ TNC (`--serial device`):
 Start `python -m base_aprs_client.simulator` and point two copies of
 `chat.py` at `--aprsis localhost:14588` to try them without a radio.
 
+## Winlink RMS gateway
+
+`base_aprs_client.winlink` runs a Winlink RMS gateway over AX.25 connected
+mode (`ax253.link`), usually on Dire Wolf's KISS port. Each station that
+connects to the gateway callsign is logged in to the Winlink CMS under its
+own callsign (Secure Gateway Login, as the Linux RMS Gateway does) and its
+session is relayed both ways:
+
+```python
+from base_aprs_client.winlink import RmsGateway, Store
+
+gw = RmsGateway(
+    "N0CALL-10",
+    password,  # the gateway callsign's Winlink password
+    grid="CN87",
+    store=Store("postoffice.sqlite"),
+)
+await gw.run_kiss("localhost", 8001)
+```
+
+With a `Store`, the gateway becomes a post office when no CMS can be
+reached: it answers B2F itself, keeps every message it's sent, and hands
+mail to each addressed callsign when that station connects (or asks for it
+with `;FW`). `post_office="always"` does that for every connection, with no
+CMS or password. Mail for email addresses and stations that never connect
+stays in the store until it expires; it isn't forwarded to the CMS later.
+
+The parts work on their own: `winlink.cms.login` gives a logged-in CMS
+connection, `winlink.postoffice.serve` runs the CMS side of a B2F session
+over any asyncio streams, and `winlink.lzhuf` is B2 compression, byte for
+byte the same as wl2k-go's. [`examples/winlink_gateway.py`](examples/winlink_gateway.py)
+is a command-line gateway:
+
+```sh
+WINLINK_GW_PASSWORD=... python examples/winlink_gateway.py \
+    --call N0CALL-10 --kiss localhost:8001 --grid CN87
+python examples/winlink_gateway.py --list --store postoffice.sqlite
+```
+
+The post office tests run wl2k-go's own client (the B2F code Pat uses)
+against it when Go is installed.
+
 ## Packet log and send queue
 
 `base_aprs_client.store.PacketStore` keeps a log of frames heard and sent,

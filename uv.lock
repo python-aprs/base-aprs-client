@@ -36,15 +36,15 @@ wheels = [
 
 [[package]]
 name = "ax253"
-version = "0.2.1"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
     { name = "bitarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e3/62/d52843be213eadac14c0a4266d19470cb7f4f56480db7d2252d670c46e8a/ax253-0.2.1.tar.gz", hash = "sha256:8be6bcab9b8a9cc9d333d06ab4b09adfbf836ccc0d88c54682303de5f168c81a", size = 75473, upload-time = "2026-11-23T02:25:32.205Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/32/bb/5f063f060b75c284057bfde08473ad32d56e929095fbf4894cbc7d6e913a/ax253-0.3.0.tar.gz", hash = "sha256:818d99a778c91af1bd202d65d43a44985ef8b19e87acdccfd2f2ec4bfe0df36f", size = 106355, upload-time = "2026-12-15T04:47:08.69Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/57/24/15fe0e02cc8d1bbcbc64ef30a0542e91f0c6f6cca6976c24bbe293568cf8/ax253-0.2.1-py3-none-any.whl", hash = "sha256:55f73b0053a9ba635788864427cf01f7105cb5ad25f8d745c2baaf395b8ec57a", size = 25472, upload-time = "2026-11-23T02:25:31.453Z" },
+    { url = "https://files.pythonhosted.org/packages/15/e6/c14f1e9b0a6b2cf8b540bdccfccaa87728656eaeedddb12e9e425f10a9c4/ax253-0.3.0-py3-none-any.whl", hash = "sha256:80a0ff7db324807cc902b6a1e794839f578a7f78170510adac0ae975be666d1e", size = 42561, upload-time = "2026-12-15T04:47:07.762Z" },
 ]
 
 [[package]]
@@ -78,7 +78,7 @@ requires-dist = [
     { name = "aiosqlite", marker = "extra == 'db'", specifier = ">=0.20" },
     { name = "aprs3", specifier = ">=8.2.0" },
     { name = "attrs", specifier = ">20" },
-    { name = "ax253", specifier = ">=0.2.1" },
+    { name = "ax253", specifier = ">=0.3.0" },
     { name = "kiss3", specifier = ">=8.1.1" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'db'", specifier = ">=2.0.30" },
 ]

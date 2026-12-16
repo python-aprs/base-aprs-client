@@ -33,5 +33,9 @@ jobs:
         python-version: ${{ matrix.python-version }}
     - name: Install Dire Wolf (for the KISS TCP tests)
       run: sudo apt-get update && sudo apt-get install -y direwolf
+    - uses: actions/setup-go@v5  # builds wl2k-go's client for the Winlink tests
+      with:
+        go-version-file: tests/b2fclient/go.mod
+        cache-dependency-path: tests/b2fclient/go.sum
     - run: uv sync --locked --all-extras
     - run: uv run pytest

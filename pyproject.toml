@@ -15,7 +15,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "aprs3 >= 8.2.0",
-    "ax253 >= 0.2.1",
+    "ax253 >= 0.3.0",  # ax253.link, for winlink
     "kiss3 >= 8.1.1",
     "attrs > 20",
 ]
