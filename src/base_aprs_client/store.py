@@ -48,6 +48,21 @@ def _due(delay: float | datetime.timedelta, at: datetime.datetime | None):
     return utcnow() + delay
 
 
+def _received_rows(heard: Iterable) -> list[dict]:
+    """Column values for frames, or ``(frame, when)`` pairs, that were heard."""
+    rows = []
+    for item in heard:
+        frame, when = item if isinstance(item, tuple) else (item, None)
+        rows.append(
+            {
+                "tnc2": str(frame),
+                "state": PacketState.RECEIVED,
+                "created": _as_utc(when) if when else utcnow(),
+            }
+        )
+    return rows
+
+
 class PacketState(enum.Enum):
     RECEIVED = "received"
     QUEUED = "queued"
@@ -86,8 +101,11 @@ class TNC2Text(TypeDecorator):
     comments, GBK, binary) as surrogate escapes, which a database won't
     take as text. Valid UTF-8 is stored as text, as usual; on SQLite any
     other line is stored as its exact bytes (a BLOB, which a TEXT column
-    holds as well) and read back as the same str. Other databases get the
-    undecodable bytes as backslash escapes (``\\xb0``) instead.
+    holds as well) and read back as the same str.
+
+    Other databases get the undecodable bytes as backslash escapes
+    (``\\xb0``) instead. That is for reading: it is not turned back, so
+    there the record's ``frame`` has the escape's text in place of the byte.
     """
 
     impl = String
@@ -124,8 +142,10 @@ class PacketRecord(Base):
 
     tnc2: Mapped[str] = mapped_column(TNC2Text)
     """
-    The frame in TNC2 monitor format (APRS-IS text), as ``str(frame)``: info
-    bytes that aren't UTF-8 are surrogate escapes, kept exactly.
+    The frame in TNC2 monitor format (APRS-IS text), as ``str(frame)``. Info
+    bytes that aren't UTF-8 are surrogate escapes, kept exactly on SQLite
+    (see ``TNC2Text``). TNC2 is one line: ``str(frame)`` ends the info at
+    its first CR or LF, so anything after that is not stored.
     """
     state: Mapped[PacketState] = mapped_column(index=True)
     created: Mapped[datetime.datetime] = mapped_column(default_factory=utcnow, index=True)
@@ -219,20 +239,19 @@ class PacketStore:
 
         Each item is a frame, or a ``(frame, when)`` pair. Much faster than
         calling ``record_received`` for each frame: most of the cost of a
-        write is the transaction, not the row.
+        write is the transaction, not the row. ``log_received`` is faster
+        still when the records aren't needed.
         """
-        rows = []
-        for item in heard:
-            frame, when = item if isinstance(item, tuple) else (item, None)
-            rows.append(
-                {
-                    "tnc2": str(frame),
-                    "state": PacketState.RECEIVED,
-                    "created": _as_utc(when) if when else utcnow(),
-                }
-            )
+        rows = _received_rows(heard)
         if not rows:
             return []
+        dialect = self.engine.dialect
+        if not (dialect.insert_returning and dialect.use_insertmanyvalues):
+            # no bulk INSERT ... RETURNING (MySQL, SQLite before 3.35)
+            records = [PacketRecord(**row) for row in rows]
+            async with self.session() as session:
+                session.add_all(records)
+            return records
         # A bulk INSERT ... RETURNING, a few statements per batch. add_all()
         # (and RETURNING with sort_by_parameter_order) send SQLite one
         # statement per row, each a trip to aiosqlite's thread: ~5x the CPU.
@@ -241,6 +260,23 @@ class PacketStore:
         async with self.session() as session:
             records = (await session.scalars(statement, rows)).all()
         return sorted(records, key=lambda record: record.id or 0)
+
+    async def log_received(
+        self,
+        heard: Iterable[APRSFrame | str | tuple[APRSFrame | str, datetime.datetime]],
+    ) -> int:
+        """
+        Log several received frames in one transaction; returns how many.
+
+        ``record_received_many`` without the records: a plain bulk INSERT,
+        which every database has and which costs about half as much. This
+        is what ``AsyncClient`` logs with.
+        """
+        rows = _received_rows(heard)
+        if rows:
+            async with self.session() as session:
+                await session.execute(insert(PacketRecord), rows)
+        return len(rows)
 
     async def record_sent(
         self, frame: APRSFrame | str, when: datetime.datetime | None = None

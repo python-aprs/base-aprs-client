@@ -3,6 +3,7 @@ import datetime
 
 import pytest
 from aprs import APRSFrame
+from sqlalchemy import select
 
 from base_aprs_client.store import PacketRecord, PacketState, PacketStore, utcnow
 
@@ -217,3 +218,39 @@ async def test_frames_that_are_not_utf8_are_kept_exactly(store):
     (second, first) = await store.history()  # newest first
     assert first.tnc2 == str(frame) and second.tnc2 == STATUS
     assert bytes(first.frame.info) == NOT_UTF8_INFO
+
+
+async def test_text_that_is_not_utf8_is_kept_exactly(store):
+    """The same, whichever ax253 made the text: surrogate escapes round trip."""
+    tnc2 = "N0CALL>APRS,qAR,K1ABC:>Temp 16.4\udcb0C"
+    (record,) = await store.record_received_many([tnc2])
+    assert await store.log_received([tnc2, STATUS]) == 2
+    assert record.tnc2 == tnc2
+    assert [r.tnc2 for r in await store.history()] == [STATUS, tnc2, tnc2]
+    async with store.session() as session:
+        stored = await session.scalars(
+            select(PacketRecord.id).where(PacketRecord.tnc2 == tnc2)
+        )
+        assert len(stored.all()) == 2
+
+
+async def test_log_received(store):
+    earlier = utcnow() - datetime.timedelta(minutes=5)
+    heard = [(APRSFrame.from_str(STATUS), earlier), MESSAGE, STATUS]
+    assert await store.log_received(heard) == 3
+    assert await store.log_received([]) == 0
+    logged = list(reversed(await store.history(PacketState.RECEIVED)))
+    assert [r.tnc2 for r in logged] == [STATUS, MESSAGE, STATUS]
+    assert logged[0].created == earlier
+    assert [r.id for r in logged] == sorted(r.id for r in logged)
+
+
+async def test_record_received_many_without_returning(store, monkeypatch):
+    """MySQL and SQLite before 3.35 have no INSERT ... RETURNING."""
+    monkeypatch.setattr(store.engine.dialect, "insert_returning", False)
+    monkeypatch.setattr(store.engine.dialect, "use_insertmanyvalues", False)
+    records = await store.record_received_many([STATUS, MESSAGE])
+    assert [r.tnc2 for r in records] == [STATUS, MESSAGE]
+    assert all(r.id is not None for r in records)
+    assert await store.log_received([STATUS]) == 1
+    assert len(await store.history()) == 3

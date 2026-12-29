@@ -69,6 +69,8 @@ MessageHandler = Callable[[Message, APRSFrame], t.Any]
 
 DEFAULT_DUPLICATE_WINDOW = 30.0
 DEFAULT_MAX_QUEUED_FRAMES = 10_000
+RECORD_GIVE_UP_AFTER = 3
+"""Failures in a row before the rest of a batch of received frames is not logged."""
 _CLOSED = object()
 
 
@@ -285,7 +287,7 @@ class AsyncClient:
     _message_queues: list[asyncio.Queue] = attrs.field(factory=list, init=False)
     dropped_frames: int = attrs.field(default=0, init=False)
     unlogged_frames: int = attrs.field(default=0, init=False)
-    """Received frames not logged to the store because it fell too far behind."""
+    """Received frames not logged: the store fell too far behind, or refused them."""
 
     _frames: asyncio.Queue = attrs.field(init=False, default=None)
     _connected: asyncio.Event = attrs.field(init=False, default=None)
@@ -379,15 +381,18 @@ class AsyncClient:
         self._frames = asyncio.Queue()
         self._connected = asyncio.Event()
         self._wakeup = asyncio.Event()
-        if protocol is None:
-            if self.connector is None:
-                raise ValueError("AsyncClient needs a connector or a protocol")
-            protocol = await self.connector()
+        if protocol is None and self.connector is None:
+            raise ValueError("AsyncClient needs a connector or a protocol")
         if self.store is not None:
-            # before the reader starts: it logs every frame to the store
+            # Before connecting: the reader logs every frame to the store
+            # from the first one, and a store that can't be set up should
+            # fail here rather than leave a connection open behind it.
             await self.store.create_all()
             self._unrecorded = collections.deque(maxlen=self.max_queued_frames or None)
             self._record_wakeup = asyncio.Event()
+        if protocol is None:
+            assert self.connector is not None
+            protocol = await self.connector()
         self._started = True
         self._set_protocol(protocol)
         self._spawn(self._run_reader())
@@ -543,24 +548,36 @@ class AsyncClient:
             self._unrecorded.clear()
             if heard:
                 try:
-                    await store.record_received_many(heard)
+                    await store.log_received(heard)
                 except Exception:  # pylint: disable=broad-except
                     await self._record_one_by_one(store, heard)
             if self._closing and not self._unrecorded:
                 return
 
     async def _record_one_by_one(self, store: "PacketStore", heard: list) -> None:
-        """Log a batch that failed frame by frame, so one bad frame loses only itself."""
-        failed = 0
-        for item in heard:
+        """
+        Log a batch that failed frame by frame, so one bad frame loses only itself.
+
+        Gives up on the rest of the batch after ``RECORD_GIVE_UP_AFTER``
+        failures in a row: then it is the database that is failing (locked,
+        disk full), and every further try could wait out its timeout.
+        """
+        failed = in_a_row = 0
+        for n, item in enumerate(heard):
             try:
-                await store.record_received_many([item])
+                await store.log_received([item])
             except Exception:  # pylint: disable=broad-except
                 failed += 1
-                self.unlogged_frames += 1
+                in_a_row += 1
                 if failed == 1:
                     logger.exception("Could not log received frame %s", item[0])
+                if in_a_row >= RECORD_GIVE_UP_AFTER:
+                    failed += len(heard) - n - 1
+                    break
+            else:
+                in_a_row = 0
         if failed:
+            self.unlogged_frames += failed
             logger.error("Could not log %d of %d received frame(s)", failed, len(heard))
 
     def _handle_message(self, message: Message, frame: APRSFrame) -> bool:
