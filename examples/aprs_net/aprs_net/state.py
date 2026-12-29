@@ -42,7 +42,8 @@ def default_form() -> dict[str, str]:
     for key in form:
         value = os.environ.get(env_name(key))
         if value is not None:
-            form[key] = label.get(value, value) if key == "connection" else value
+            # an unknown connection is left blank, for net control to choose
+            form[key] = label.get(value.strip(), "") if key == "connection" else value
     return form
 
 
@@ -67,14 +68,22 @@ def env_text(form: dict[str, str]) -> str:
 
 
 def settings_from_form(form_data: dict[str, str]) -> Settings:
+    """
+    The form's settings; raises ValueError if the connection isn't one we know.
+
+    Guessing APRS-IS would send text lines to a KISS TNC, which ignores them.
+    """
     f = {k: v.strip() for k, v in form_data.items()}
+    connection = CONNECTIONS.get(f.get("connection", ""))
+    if connection is None:
+        raise ValueError(f"choose a connection: {', '.join(CONNECTIONS)}")
     defaults = Settings()
     bulletin_minutes = _float(f.get("bulletin_minutes", "")) or 0
     retries = _float(f.get("message_retries", ""))
     retries = None if retries is None or retries < 0 else retries
     return Settings(
         mycall=f.get("mycall", "").upper() or defaults.mycall,
-        connection=CONNECTIONS.get(f.get("connection", ""), "aprsis"),
+        connection=connection,
         address=f.get("address", ""),
         passcode=f.get("passcode") or "-1",
         path=f.get("path", ""),
@@ -141,6 +150,10 @@ class NetState(rx.State):
     connected: bool = False
     error: str = ""
     form: dict[str, str] = {}
+    loaded: bool = False
+    """``form`` is filled in. The page waits for it: the connection dropdown
+    only takes its default when it first appears, so showing it early on a
+    slow link left it blank."""
     net_name: str = ""
     mycall: str = ""
     opened: str = ""
@@ -196,6 +209,7 @@ class NetState(rx.State):
     @rx.event
     def load(self):
         """Fill the setup form and show the current net, if one is open."""
+        self.loaded = True
         self.restore_info = ""
         if NET is not None:
             settings = NET.settings
@@ -283,7 +297,10 @@ class NetState(rx.State):
         self.form = {k: v for k, v in f.items() if k != "restore"}
         if not f.get("mycall"):
             return rx.toast.error("Enter your callsign")
-        settings = settings_from_form(f)
+        try:
+            settings = settings_from_form(f)
+        except ValueError as exc:
+            return rx.toast.error(f"Can't open the net: {exc}")
         saved = self._saved() if f.get("restore") else None
         net = Net.restore(saved, settings) if saved else Net(settings)
         try:

@@ -19,11 +19,12 @@ import io
 import logging
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import attrs
-from aprs import APRSFrame, Message, Position
+from aprs import APRSFrame, Message, Position, create_aprsis_connection
+from aprs.aprsis import APRSDecode
 from aprs.position import PositionMixin
 
 from base_aprs_client import (
@@ -41,6 +42,54 @@ CALLSIGN = re.compile(r"\b([A-Z]{1,2}[0-9][A-Z]{1,4}|[0-9][A-Z][0-9][A-Z]{1,3})\
 
 STATUS_MAX = 62
 """The longest status text APRS allows (without a timestamp)."""
+
+LOGIN_TIMEOUT = 10.0
+"""Seconds to wait for an APRS-IS server to answer the login."""
+
+
+@attrs.define
+class LoginDecode(APRSDecode):
+    """Decodes APRS-IS lines, and notices the server's answer to the login."""
+
+    answered: asyncio.Event = attrs.field(factory=asyncio.Event)
+    _tail: bytes = attrs.field(default=b"", init=False)
+
+    def update(self, new_data: bytes) -> Iterable[APRSFrame]:
+        if not self.answered.is_set():
+            seen = self._tail + new_data
+            if b"# logresp" in seen:
+                self.answered.set()
+            self._tail = seen[-8:]  # the answer may be split across reads
+        return super().update(new_data)
+
+
+async def aprsis_login(mycall: str, host: str, port: int, passcode: str) -> Any:
+    """
+    Connect to APRS-IS and wait until the server answers the login.
+
+    Something that isn't an APRS-IS server (a KISS TNC, say) accepts the
+    connection and ignores every packet, which would look like a working net.
+    """
+    decoder = LoginDecode()
+    transport, protocol = await create_aprsis_connection(
+        host=host,
+        port=port,
+        user=mycall,
+        passcode=passcode,
+        protocol_kwargs={"decoder": decoder},
+    )
+    try:
+        await asyncio.wait_for(decoder.answered.wait(), LOGIN_TIMEOUT)
+    except TimeoutError:
+        transport.close()
+        raise TimeoutError(
+            f"{host}:{port} didn't answer the APRS-IS login. "
+            "If it's a TNC, choose KISS TCP."
+        ) from None
+    except BaseException:
+        transport.close()
+        raise
+    return protocol
 
 
 def now() -> datetime.datetime:
@@ -96,8 +145,12 @@ class Settings:
         """An AsyncClient for this connection; not started yet."""
         host, _, port = self.address.rpartition(":")
         if self.connection == "aprsis":
-            return AsyncClient.aprsis(
-                self.mycall, host, int(port or 14580), self.passcode, **kwargs
+            return AsyncClient(
+                self.mycall,
+                connector=lambda: aprsis_login(
+                    self.mycall, host, int(port or 14580), self.passcode
+                ),
+                **kwargs,
             )
         if self.connection == "kiss_tcp":
             return AsyncClient.kiss_tcp(
