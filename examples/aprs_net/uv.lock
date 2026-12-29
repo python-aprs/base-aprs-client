@@ -32,16 +32,16 @@ requires-dist = [
 
 [[package]]
 name = "aprs3"
-version = "8.2.0"
+version = "8.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
     { name = "ax253" },
     { name = "kiss3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/71/15/0fa84183ec432442be9423db19d7ac122a78f938023214498e556dcf92ac/aprs3-8.2.0.tar.gz", hash = "sha256:ef652e16a3c0c42d63de0432c60743339b94c1b81e84ee78f15995d6803ecbac", size = 871754, upload-time = "2026-11-23T06:07:33.353Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/a7/5c0c8f0d227a0c52569779c27a0666d4abb19dcd3fab77c0b6d059d242e2/aprs3-8.3.0.tar.gz", hash = "sha256:1f431115ed642532ca2c5c21c373ed5f59c837b18b0e70946a28904f646ba094", size = 912983, upload-time = "2026-12-29T08:52:14.936Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/b5/f177529966d792ea5e6ef0933875aef83cd45e232df0d8ef272ca1c080de/aprs3-8.2.0-py3-none-any.whl", hash = "sha256:daafcaec84ffe6213cb74e77d7a4f484926e6edce6b77cb9a351ecd527a1ec5e", size = 26655, upload-time = "2026-11-23T06:07:32.285Z" },
+    { url = "https://files.pythonhosted.org/packages/44/6a/263785676c061c3ad7f9cc5555da5f375548f68c9569ba51fed2e72c55f2/aprs3-8.3.0-py3-none-any.whl", hash = "sha256:697ac3a5514162c47c56bec281f3bf8026209927740f9ce4c24eb1aa968ba319", size = 56902, upload-time = "2026-12-29T08:52:13.94Z" },
 ]
 
 [[package]]
@@ -88,7 +88,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", marker = "extra == 'db'", specifier = ">=0.20" },
-    { name = "aprs3", specifier = ">=8.2.0" },
+    { name = "aprs3", specifier = ">=8.3.0" },
     { name = "attrs", specifier = ">20" },
     { name = "ax253", specifier = ">=0.2.1" },
     { name = "kiss3", specifier = ">=8.1.1" },
