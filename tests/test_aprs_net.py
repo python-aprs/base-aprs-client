@@ -15,6 +15,7 @@ from base_aprs_client import APRSISSimulator, AsyncClient
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "examples" / "aprs_net"))
 
+from aprs_net import net as net_module  # noqa: E402
 from aprs_net.net import CALLSIGN, STATUS_MAX, Net, Settings, base_call  # noqa: E402
 
 
@@ -201,6 +202,37 @@ def test_settings_build_each_connection():
         assert str(client.mycall) == "N0CALL"
     with pytest.raises(ValueError, match="unknown connection"):
         Settings(connection="carrier pigeon").client()
+
+
+async def test_aprsis_to_a_tnc_fails_to_open(monkeypatch):
+    """A KISS TNC never answers the login, so the net must not look connected."""
+    monkeypatch.setattr(net_module, "LOGIN_TIMEOUT", 0.2)
+    hung_up = asyncio.Event()
+
+    async def tnc(reader, writer):
+        await reader.readline()
+        writer.write(b"\r\ncmd:")  # as Dire Wolf answers a text line
+        await reader.read()
+        hung_up.set()
+        writer.close()
+
+    server = await asyncio.start_server(tnc, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    n = Net(Settings(address=f"127.0.0.1:{port}"))
+    with pytest.raises(OSError, match="choose KISS TCP"):
+        await n.open()
+    assert not n.running
+    await asyncio.wait_for(hung_up.wait(), 5)
+    server.close()
+
+
+def test_login_answer_split_across_reads():
+    decoder = net_module.LoginDecode()
+    assert list(decoder.update(b"# server banner\r\n# log")) == []
+    assert not decoder.answered.is_set()
+    frames = list(decoder.update(b"resp N0CALL unverified\r\nN0CALL>APRS:>hi\r\n"))
+    assert decoder.answered.is_set()
+    assert [str(f) for f in frames] == ["N0CALL>APRS:>hi"]
 
 
 async def test_beacon_text(sim):
