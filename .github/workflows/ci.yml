@@ -35,3 +35,17 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y direwolf
     - run: uv sync --locked --all-extras
     - run: uv run pytest
+
+  aprs-stations:
+    # the multi-station server example is its own uv project
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/aprs_stations
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # setuptools_scm needs tags
+    - uses: astral-sh/setup-uv@v6
+    - run: uv sync --locked
+    - run: uv run pytest

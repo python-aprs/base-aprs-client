@@ -87,5 +87,6 @@ python-version = "3.11"
 extra-paths = ["examples", "examples/aprs_net"]
 
 [tool.ty.src]
-# the aprs_net example is a Reflex app with its own requirements
-exclude = ["examples/aprs_net"]
+# the aprs_net and aprs_stations examples are Reflex apps with their own
+# requirements (and their own CI job)
+exclude = ["examples/aprs_net", "examples/aprs_stations"]
