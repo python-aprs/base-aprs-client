@@ -95,6 +95,7 @@ def setup_view() -> rx.Component:
                         rx.select(
                             list(CONNECTIONS),
                             name="connection",
+                            placeholder="Choose one",
                             default_value=NetState.form["connection"],
                             on_change=lambda value: NetState.set_form_field(
                                 "connection", value
@@ -685,7 +686,7 @@ def index() -> rx.Component:
                 NetState.phase,
                 ("running", running_view()),
                 ("closed", closed_view()),
-                setup_view(),
+                rx.cond(NetState.loaded, setup_view(), rx.spinner(size="3")),
             ),
             # poll the net once a second while the page is open
             rx.moment(interval=1000, on_change=NetState.tick, display="none"),

@@ -63,7 +63,8 @@ them in next time. To fill in the form ahead of time on any browser, set
 `APRS_NET_ADDRESS`, `APRS_NET_PASSCODE`, `APRS_NET_NAME`,
 `APRS_NET_BEACON_COMMENT` and so on. The **Environment variables** button
 shows the current settings as `export` lines to copy. Settings remembered by
-the browser take precedence over the environment.
+the browser take precedence over the environment. They're kept separately for
+each browser and each address you open the page at.
 
 ### Trying it without a radio
 
